@@ -3,6 +3,7 @@
 # 由 .github/workflows/kbuild.yml 调用
 
 set -u
+set -o pipefail
 
 export ARCH=arm64
 export PATH=/usr/lib/llvm-17/bin:$PATH
@@ -70,7 +71,13 @@ fi
 echo "=============================================="
 echo "  [7/8] 编译模块（真 modpost）"
 echo "=============================================="
-make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" modules
+if ! make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
+  echo ""
+  echo "############## 编译失败，关键错误摘录 ##############"
+  grep -nE "FATAL|fatal|error|Error|undefined|missing|No rule|WARNING" "$GITHUB_WORKSPACE/build.log" | tail -40 || true
+  echo "############## 以上是错误摘录 ##############"
+  exit 1
+fi
 echo "--- 产物 ---"
 ls -l "$GITHUB_WORKSPACE"
 
@@ -82,6 +89,8 @@ shopt -s nullglob
 kos=(*.ko)
 if [ ${#kos[@]} -eq 0 ]; then
   echo "!!! 没有生成 .ko !!!"
+  echo "######## build.log 尾部 ########"
+  tail -60 build.log 2>/dev/null || true
   exit 1
 fi
 for f in "${kos[@]}"; do
