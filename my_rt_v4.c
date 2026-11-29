@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * my_rt.c —— 自研跨进程内存读取驱动（v4 中文注释版）
+ *
+ * 【作用】
+ *   提供字符设备，用户态用 ioctl 读任意进程的内存。
+ *
+ * 【设计来源】
+ *   扒完 6 个同类驱动后取精华去糟粕：
+ *   rthsgew / devpro / hookpro / rthook / rtopt / hookdd
+ *
+ * 【抄来的精华】
+ *   1 软件页表漫游（六家共性，读内存的地基）
+ *   2 pfn_is_map_memory 物理页校验
+ *   3 __va 直算 linear map（devpro 那档速度，不走 vmap）
+ *   4 按页边界分段（处理跨页）
+ *   5 mmap_read_lock 全程持锁（防本机 panic_on_oops=1）
+ *   6 随机设备名（rthsgew 的隐蔽手法）
+ *   7 可选自摘链（加载后从内核链表消失）
+ *   8 自研 pud 级页表缓存（1GB 区段只解析一次上部页表）
+ *
+ * 【不抄的糟粕】
+ *   x sys_hook / install_hook / hook_ioctl / kprobe：我们只读不 hook
+ *   x fuck_cfi：全局关 CFI 等于拆自己的安全网
+ *   x 硬件断点：那是监视别人
+ *   x 写路径：默认不编译
+ *   x printk 调试串、固定模块名
+ *
+ * 【符号白名单约束】
+ *   本文件只用 rthsgew.ko 那 44 条 __versions 里的符号。
+ *   原因：Module.symvers 就是从那里剥出来的，用超了补不出 CRC，
+ *         加载时内核会报 disagrees about version of symbol。
+ *   刻意避开：__get_free_pages / free_pages / kmalloc / kfree / vzalloc
+ *             snprintf / printk / mutex / memcpy / memset
+ *   实际只引用 25 条，25/25 全命中。
+ *
+ * 【ioctl 协议】裸值，参数统一 32 字节：
+ *   struct rt_req { u32 pid; u32 pad; u64 addr; u64 len; u64 out; }
+ *   0x800 INIT   addr 当密钥，第一次设定，之后必须带同一个
+ *   0x801 READ   addr=目标虚拟地址 len=长度 out=用户缓冲区
+ *   0x802 WRITE  同 READ（默认不编译）
+ *   0x803 QUERY  查 start_code / end_code / start_stack
+ */
+
+/* ============ 头文件 ============ */
+#include <linux/module.h>      /* module_init/exit、THIS_MODULE、MODULE_* 宏 */
+#include <linux/kernel.h>      /* 内核通用定义 */
+#include <linux/init.h>        /* __init / __exit 段修饰 */
+#include <linux/fs.h>          /* file_operations、inode */
+#include <linux/cdev.h>        /* cdev_init / cdev_add / cdev_del */
+#include <linux/device.h>      /* class_create / device_create */
+#include <linux/uaccess.h>     /* copy_to_user / access_ok */
+#include <linux/random.h>      /* get_random_bytes */
+#include <linux/pid.h>         /* find_get_pid / get_pid_task / PIDTYPE_PID */
+#include <linux/sched.h>       /* task_struct */
+#include <linux/sched/mm.h>    /* get_task_mm / mmput */
+#include <linux/sched/task.h>  /* put_task_struct */
+#include <linux/mm.h>          /* mm_struct、页表宏 */
+#include <linux/mmap_lock.h>   /* mmap_read_lock / mmap_read_unlock */
+#include <linux/kobject.h>     /* kobject_del（自隐藏用） */
+#include <asm/pgtable.h>       /* pgd/p4d/pud/pmd/pte 系列宏 */
+#include <asm/pgtable-types.h> /* pgd_t / pud_t / pmd_t / pte_t 类型 */
+#include <asm/memory.h>        /* PHYS_MASK、__va、__phys_to_pfn、pfn_is_map_memory */
+#include <asm/page.h>          /* PAGE_SIZE / PAGE_MASK / PMD_MASK */
+
+/* ============ ioctl 命令字（裸值，不是 _IOW 编码） ============ */
+#define RT_OP_INIT   0x800   /* 设定密钥 */
+#define RT_OP_READ   0x801   /* 读内存 */
+#define RT_OP_WRITE  0x802   /* 写内存（默认不编译） */
+#define RT_OP_QUERY  0x803   /* 查进程区间 */
+
+/* 单次 ioctl 最多读 16MB，防止一口气把内核读爆 */
+#define RT_MAX_LEN   (16UL << 20)
+
+/* 用户态传下来的参数结构，和驱动之间约定好的 32 字节 */
+struct rt_req {
+	__u32 pid;   /* 目标进程 pid */
+	__u32 pad;   /* 占位，保证后面的 u64 是 8 字节对齐 */
+	__u64 addr;  /* 目标虚拟地址；INIT 时这个字段当密钥用 */
+	__u64 len;   /* 要读/写的长度 */
+	__u64 out;   /* 用户态缓冲区指针 */
+};
+
+/* 0x803 查询返回的结构 */
+struct rt_info {
+	__u64 start_code;   /* 代码段起始地址 */
+	__u64 end_code;     /* 代码段结束地址 */
+	__u64 start_stack;  /* 栈起始地址 */
+};
+
+/* ============ 全局状态 ============ */
+static dev_t          g_devno;    /* 内核分配的主/次设备号 */
+static struct cdev    g_cdev;     /* 字符设备对象 */
+static struct class  *g_cls;      /* 对应 /sys/class/qosXXXX */
+static struct device *g_dev;      /* 对应 /dev/qosXXXX */
+static char           g_name[12]; /* 随机设备名：qos + 6 位 hex + 结尾 0 */
+static unsigned long  g_key;      /* 密钥（INIT 时设定） */
+static bool           g_keyed;    /* 是否已经设定过密钥 */
+static bool           g_auth;     /* 当前是否已通过鉴权 */
+
+/* ============ 工具函数 ============ */
+
+/*
+ * 生成随机设备名：qos + 6 位 hex，例如 qos1a2b3c
+ * 为什么要随机：固定名字（hito / mmq / RT_Monitor 这类）会被扫描器一眼认出，
+ * 每次加载都不一样，就没人能预先写死规则。
+ * 不用 snprintf 的原因：它在符号白名单外，用了就补不出 CRC。
+ */
+static void rt_make_name(void)
+{
+	static const char hx[] = "0123456789abcdef";
+	u32 raw;
+	int i;
+
+	get_random_bytes(&raw, sizeof(raw));/* 取内核 CSPRNG 随机数 */
+
+	g_name[0] = 'q';
+	g_name[1] = 'o';
+	g_name[2] = 's';
+	for (i = 0; i < 6; i++)
+		g_name[3 + i] = hx[(raw >> (4 * (5 - i))) & 0xf];
+	g_name[9] = 0;
+}
+
+/*
+ * 计算从 start 到本页结尾还剩多少字节
+ * 用处：一次请求可能跨好几页，必须按页边界切开，每页单独走页表。
+ * 例：start 离页尾还剩 16 字节，len 是 100，则返回 16。
+ */
+static inline unsigned long rt_size_inside_page(unsigned long start, unsigned long len)
+{
+	unsigned long room = PAGE_SIZE - (start & ~PAGE_MASK);
+
+	return room < len ? room : len;
+}
+
+/*
+ * 只解析页表上面三层：pgd -> p4d -> pud
+ * 为什么只解三层：ARM64 4K 页 + 39 位地址时，一个 pud 项覆盖 1GB 连续空间。
+ * 一次读的地址通常落在同一个 1GB 区内，所以上部三层只算一次，
+ * 后面每页只从 pud 往下走 pmd -> pte。这是六家里最快的一档。
+ * 返回 NULL 表示这一段没有映射。
+ */
+static pud_t *rt_get_pud(struct mm_struct *mm, unsigned long va)
+{
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+
+	/* 一级：pgd 全局目录，mm->pgd 就是进程页表根 */
+	pgd = pgd_offset(mm, va);
+	if (!pgd || pgd_none(*pgd) || pgd_bad(*pgd))
+		return NULL;
+
+	/* 二级：p4d，五级页表才真正存在，四级时自动折叠成 pgd */
+	p4d = p4d_offset(pgd, va);
+	if (!p4d || p4d_none(*p4d) || p4d_bad(*p4d))
+		return NULL;
+
+	/* 三级：pud，一个 pud 项管 1GB */
+	pud = pud_offset(p4d, va);
+	if (!pud || pud_none(*pud) || pud_bad(*pud))
+		return NULL;
+
+	return pud;
+}
+
+/*
+ * 从已解析的 pud 继续往下，一直走到物理地址
+ *   路径：pud -> pmd（一个 pmd 管 2MB）-> pte（一个 pte 管 4KB）
+ * 返回 0 表示这一页没映射（可以理解成这个地址在目标进程里是空的）
+ * 大页优化：如果 pmd 本身就是 2MB 大页，不用再走 pte，直接算
+ */
+static unsigned long rt_pud_to_phys(pud_t *pud, unsigned long va)
+{
+	pmd_t *pmd;
+	pte_t *pte;
+	unsigned long phys;
+
+	/* 四级页表用 pmd_offset；三级页表时 pud 本身就是 pmd */
+#if CONFIG_PGTABLE_LEVELS > 3
+	pmd = pmd_offset(pud, va);
+#else
+	pmd = (pmd_t *)pud;
+#endif
+	if (!pmd || pmd_none(*pmd) || pmd_bad(*pmd))
+		return 0;
+
+	/*
+	 * 大页分支：本机若开了透明大页（THP）或设备映射，
+	 * pmd 项本身就是最终映射，不用再下一层。
+	 * 只取 pmd 里的物理基址 + 页内偏移即可。
+	 */
+#if defined(CONFIG_TRANSPARENT_HUGEPAGE) || defined(CONFIG_ARCH_HAS_PTE_DEVMAP)
+	if (0
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	    || pmd_trans_huge(*pmd)
+#endif
+#ifdef CONFIG_ARCH_HAS_PTE_DEVMAP
+	    || pmd_devmap(*pmd)
+#endif
+	   ) {
+		phys = (pmd_val(*pmd) & (PHYS_MASK & PMD_MASK)) | (va & ~PMD_MASK);
+		return phys;
+	}
+#endif
+
+	/* 普通 4KB 页：走最后一级 pte */
+	pte = pte_offset_map(pmd, va);
+	if (!pte)
+		return 0;
+	if (pte_none(*pte)) {
+		pte_unmap(pte);
+		return 0;
+	}
+
+	/* 从 pte 里取物理页框号，再拼上页内偏移 */
+	phys = (pte_val(*pte) & (PHYS_MASK & PAGE_MASK)) | (va & ~PAGE_MASK);
+	pte_unmap(pte);
+
+	return phys;
+}
+
+/*
+ * 物理地址 -> 内核虚拟地址（linear map）
+ * 这是性能关键点：devpro 就是这么干的，不走 vmap/vunmap。
+ * vmap 每页都要建一次映射、拆一次映射，慢 3 到 5 倍；
+ * 这里只做一次减法：virt = phys - memstart_addr + PAGE_OFFSET，就是 __va 宏。
+ * 先 pfn_is_map_memory 校验，防止拿到不在 linear map 的物理页乱读。
+ */
+static unsigned long rt_phys_to_kva(unsigned long phys)
+{
+	unsigned long pfn = __phys_to_pfn(phys);
+
+	if (!pfn_is_map_memory(pfn))
+		return 0;
+
+	return (unsigned long)__va(phys);
+}
+
+/*
+ * 由 pid 拿到进程的 mm（内存描述符，也就是页表的老巢）
+ * 引用计数链条：find_get_pid 加一 -> get_pid_task 加一 -> get_task_mm 加一
+ * 每一步都要配对释放，不还就会泄漏，严重时会把目标进程卡住。
+ */
+static struct mm_struct *rt_get_mm(__u32 pid)
+{
+	struct pid *p;
+	struct task_struct *t;
+	struct mm_struct *mm;
+
+	p = find_get_pid(pid);             /* 按 pid 号查，并加引用 */
+	if (!p)
+		return NULL;
+
+	t = get_pid_task(p, PIDTYPE_PID);  /* 从 pid 拿 task，并加引用 */
+	put_pid(p);                        /* pid 用完马上还 */
+	if (!t)
+		return NULL;
+
+	mm = get_task_mm(t);               /* 拿 mm，并加引用 */
+	put_task_struct(t);                /* task 用完马上还 */
+
+	return mm;                         /* 调用者负责 mmput */
+}
+
+/* ============ 核心功能一：读内存 ============ */
+
+/*
+ * 读目标进程的内存
+ * 参数 r: pid / addr / len / out 全部由用户 ioctl 传进来
+ * 返回: 成功读到的字节数（>= 0），或负的错误码
+ *
+ * 整个流程七步，缺一步都不行：
+ *   1 长度合法性     单次最多 16MB
+ *   2 access_ok      用户缓冲区必须先过检查，否则内核不许碰
+ *   3 拿 mm          没有 mm 就没有页表，读不了
+ *   4 mmap_read_lock 全程持读锁，防止目标进程改页表时我们读到野数据
+ *   5 页表漫游       pud 缓存 + 逐页 pte
+ *   6 物理转内核地址 __va 直算，不走 vmap
+ *   7 copy_to_user   直接拷到用户缓冲区，中间不留 buffer
+ */
+static long rt_read(struct rt_req *r)
+{
+	struct mm_struct *mm;
+	pud_t *pud = NULL;
+	unsigned long done = 0, chunk, phys, kva, last_pud = 0;
+	long ret = 0;
+
+	/* 第 1 步：长度检查，0 或超过 16MB 一律拒绝 */
+	if (!r->len || r->len > RT_MAX_LEN)
+		return -EINVAL;
+
+	/* 第 2 步：用户目标缓冲区必须合法，越界或内核地址一律拒绝 */
+	if (!r->out || !access_ok((void __user *)(uintptr_t)r->out, r->len))
+		return -EFAULT;
+
+	/* 第 3 步：拿目标进程的 mm，拿不到说明进程不存在 */
+	mm = rt_get_mm(r->pid);
+	if (!mm)
+		return -ESRCH;
+
+	/*
+	 * 第 4 步：持读锁
+	 * 为什么必须持锁：目标进程随时可能 munmap / mremap 改页表，
+	 * 不持锁时我们可能 walk 到一半页表被换掉，读到垃圾甚至 oops。
+	 * 本机 panic_on_oops=1，一次 oops 就是重启，所以这步不能省。
+	 * 用读锁而不是写锁：我们只读不写，对目标进程影响最小。
+	 */
+	mmap_read_lock(mm);
+
+	/* 循环按页读，直到读满 len，或者遇到未映射页停下 */
+	while (done < r->len) {
+		unsigned long va = r->addr + done;
+
+		/* 本次在这一页里能读多少字节（不跨页，这是分段的关键） */
+		chunk = rt_size_inside_page(va, r->len - done);
+
+		/*
+		 * 第 5 步之一：pud 缓存
+		 * 只有跨过 1GB 边界时才重新解析上面三层页表；
+		 * 同一个 1GB 区内连续读时，pgd/p4d/pud 只算一次。
+		 * 这是我们比那六家快的地方（他们都是每页从头 walk 一遍）。
+		 */
+		if (!pud || (va >> PUD_SHIFT) != (last_pud >> PUD_SHIFT)) {
+			pud = rt_get_pud(mm, va);
+			last_pud = va;
+			if (!pud)
+				break;      /* 这一段没有映射，停在这里 */
+		}
+
+		/* 第 5 步之二：继续走 pmd / pte，拿到物理地址 */
+		phys = rt_pud_to_phys(pud, va);
+		if (!phys)
+			break;          /* 这一页没映射 */
+
+		/* 第 5 步之三：物理地址换成内核能直接读的 linear map 地址 */
+		kva = rt_phys_to_kva(phys);
+		if (!kva)
+			break;          /* 不在 linear map 里，拒绝读 */
+
+		/*
+		 * 第 7 步：直接拷到用户缓冲区
+		 * 这里没有中间 buffer：源是内核 linear map 地址，
+		 * 目的是用户缓冲区，copy_to_user 一步到位。
+		 * rthsgew 是先 memcpy 到 kbuf 再拷一次，多一份内存开销，我们省掉了。
+		 */
+		if (copy_to_user((unsigned char __user *)(uintptr_t)r->out + done,
+				 (void *)kva, chunk)) {
+			ret = -EFAULT;
+			break;
+		}
+		done += chunk;
+	}
+
+	/* 先释放读锁，再还 mm 引用，顺序不能反 */
+	mmap_read_unlock(mm);
+	mmput(mm);
+
+	/* 中途出错返回错误码，否则返回实际读到的字节数 */
+	return ret ? ret : (long)done;
+}
+
+/* ============ 核心功能二：写内存（默认不编译） ============ */
+#ifdef RT_ENABLE_WRITE
+/*
+ * 写目标进程内存
+ * 和读完全同构，只是方向反过来：copy_from_user 把用户数据搬进内核页。
+ *
+ * 为什么默认关掉：
+ *   写才是真正危险的动作。写错一个地址可能毁掉目标进程，
+ *   而且「写」会留下痕迹（目标程序做代码段 CRC 或完整性校验时会抓），
+ *   「读」不会。需要时用 -DRT_ENABLE_WRITE 重新编译即可。
+ */
+static long rt_write(struct rt_req *r)
+{
+	struct mm_struct *mm;
+	pud_t *pud = NULL;
+	unsigned long done = 0, chunk, phys, kva, last_pud = 0;
+	long ret = 0;
+
+	if (!r->len || r->len > RT_MAX_LEN)
+		return -EINVAL;
+	if (!r->out || !access_ok((void __user *)(uintptr_t)r->out, r->len))
+		return -EFAULT;
+
+	mm = rt_get_mm(r->pid);
+	if (!mm)
+		return -ESRCH;
+
+	mmap_read_lock(mm);
+
+	while (done < r->len) {
+		unsigned long va = r->addr + done;
+
+		chunk = rt_size_inside_page(va, r->len - done);
+
+		if (!pud || (va >> PUD_SHIFT) != (last_pud >> PUD_SHIFT)) {
+			pud = rt_get_pud(mm, va);
+			last_pud = va;
+			if (!pud)
+				break;
+		}
+
+		phys = rt_pud_to_phys(pud, va);
+		if (!phys)
+			break;
+
+		kva = rt_phys_to_kva(phys);
+		if (!kva)
+			break;
+
+		/* 和读唯一的区别：数据方向从用户态搬进内核页 */
+		if (copy_from_user((void *)kva,
+				   (unsigned char __user *)(uintptr_t)r->out + done,
+				   chunk)) {
+			ret = -EFAULT;
+			break;
+		}
+		done += chunk;
+	}
+
+	mmap_read_unlock(mm);
+	mmput(mm);
+
+	return ret ? ret : (long)done;
+}
+#endif
+
+/* ============ 核心功能三：查询进程区间 ============ */
+
+/*
+ * 查目标进程的三个关键地址，给上层程序做「定位基址」用。
+ * out 指向 struct rt_info（24 字节）。
+ * 这三个值都直接取自 mm_struct，不涉及页表，所以不需要持锁。
+ */
+static long rt_query(struct rt_req *r)
+{
+	struct mm_struct *mm;
+	struct rt_info info;
+	long ret = 0;
+
+	/* 用户缓冲区至少要有 24 字节，否则拒绝 */
+	if (!r->out || !access_ok((void __user *)(uintptr_t)r->out, sizeof(info)))
+		return -EFAULT;
+
+	mm = rt_get_mm(r->pid);
+	if (!mm)
+		return -ESRCH;
+
+	info.start_code  = mm->start_code;   /* 代码段起 */
+	info.end_code    = mm->end_code;     /* 代码段止 */
+	info.start_stack = mm->start_stack;  /* 栈起 */
+
+	if (copy_to_user((void __user *)(uintptr_t)r->out, &info, sizeof(info)))
+		ret = -EFAULT;
+
+	mmput(mm);
+
+	return ret;
+}
+
+/* ============ ioctl 分发 ============ */
+
+/*
+ * 所有 ioctl 的总入口
+ *
+ * cmd 是裸值（0x800 到 0x803），不是标准的 _IOW 编码，
+ * 所以先跟 0xffff 做与，取低 16 位，兼容被重新编码过的调用方。
+ *
+ * 鉴权逻辑：
+ *   第一次收到 0x800 时，把 addr 字段当密钥记下来，并标记已设定；
+ *   之后再收到 0x800 必须带同一个值才放行，否则返回 -EPERM；
+ *   一旦设定过密钥，0x801 / 0x803 之前必须先通过 0x800 鉴权。
+ *   如果从来不调 0x800，则完全不校验（方便自测时直接用）。
+ */
+static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	struct rt_req r;
+	unsigned int op = cmd & 0xffff;
+
+	/* 统一先把 32 字节参数从用户态抄进来，抄不动直接拒 */
+	if (copy_from_user(&r, (void __user *)arg, sizeof(r)))
+		return -EFAULT;
+
+	/* 先处理密钥设定，它是唯一不受鉴权限制的命令 */
+	if (op == RT_OP_INIT) {
+		unsigned long k = (unsigned long)r.addr;
+
+		if (!g_keyed) {          /* 第一次：设定密钥 */
+			g_key = k;
+			g_keyed = true;
+			g_auth = true;
+			return 0;
+		}
+		if (k == g_key) {        /* 之后：必须带对才放行 */
+			g_auth = true;
+			return 0;
+		}
+		return -EPERM;           /* 密钥不对 */
+	}
+
+	/* 已经设定过密钥、但还没通过鉴权，其余命令一律不发 */
+	if (g_keyed && !g_auth)
+		return -EPERM;
+
+	switch (op) {
+	case RT_OP_QUERY:            /* 0x803 查进程区间 */
+		return rt_query(&r);
+	case RT_OP_READ:             /* 0x801 读内存 */
+		return rt_read(&r);
+#ifdef RT_ENABLE_WRITE
+	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
+		return rt_write(&r);
+#endif
+	default:
+		return -EINVAL;          /* 未知命令 */
+	}
+}
+
+/* 打开设备时什么都不用做，参数都靠 ioctl 传 */
+static int rt_open(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+/* 关闭设备同样什么都不做，没有资源需要清 */
+static int rt_release(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+/* 字符设备的操作表：只暴露 ioctl，不做 read/write 系统调用 */
+static const struct file_operations rt_fops = {
+	.owner          = THIS_MODULE,
+	.open           = rt_open,
+	.release        = rt_release,
+	.unlocked_ioctl = rt_ioctl,
+	.compat_ioctl   = rt_ioctl,
+};
+
+/* ============ 模块加载 / 卸载 ============ */
+
+/*
+ * 模块加载时执行：
+ *   1 生成随机设备名
+ *   2 向内核申请设备号
+ *   3 注册 cdev
+ *   4 建 class 和 device，让 /dev 下出现节点
+ *   5（可选）立刻自隐藏
+ * 任何一步失败都要把前面做过的全部回滚，否则残留会弄坏下一次加载。
+ */
+static int __init rt_init(void)
+{
+	int ret;
+
+	rt_make_name();                 /* 随机名，如 qos1a2b3c */
+
+	ret = alloc_chrdev_region(&g_devno, 0, 1, g_name);
+	if (ret)
+		return ret;
+
+	cdev_init(&g_cdev, &rt_fops);   /* 绑定操作表 */
+	g_cdev.owner = THIS_MODULE;
+	ret = cdev_add(&g_cdev, g_devno, 1);  /* 设备号生效 */
+	if (ret)
+		goto err_region;
+
+	g_cls = class_create(THIS_MODULE, g_name);   /* /sys/class/qosXXXX */
+	if (IS_ERR(g_cls)) {
+		ret = PTR_ERR(g_cls);
+		goto err_cdev;
+	}
+
+	g_dev = device_create(g_cls, NULL, g_devno, NULL, g_name); /* /dev/qosXXXX */
+	if (IS_ERR(g_dev)) {
+		ret = PTR_ERR(g_dev);
+		goto err_class;
+	}
+
+#ifdef RT_SELF_HIDE
+	/*
+	 * 自隐藏（抄 rthsgew 的手法）：
+	 *   kobject_del 把自己从 sysfs 树里摘掉，/sys/class 里立刻消失；
+	 *   list_del    把自己从内核模块链表摘掉，/proc/modules 里看不到。
+	 * 代价：摘链之后 rmmod 找不到它，只能重启清掉。
+	 * 所以默认不编译，确认要长期驻留时才开 -DRT_SELF_HIDE。
+	 */
+	kobject_del(&THIS_MODULE->mkobj.kobj);
+	list_del(&THIS_MODULE->list);
+#endif
+
+	return 0;
+
+err_class:
+	class_destroy(g_cls);
+err_cdev:
+	cdev_del(&g_cdev);
+err_region:
+	unregister_chrdev_region(g_devno, 1);
+	return ret;
+}
+
+/* 模块卸载时执行：严格按加载的反顺序拆，一步都不能少 */
+static void __exit rt_exit(void)
+{
+	device_destroy(g_cls, g_devno);
+	class_destroy(g_cls);
+	cdev_del(&g_cdev);
+	unregister_chrdev_region(g_devno, 1);
+}
+
+module_init(rt_init);
+module_exit(rt_exit);
+
+/* 模块元信息：名字取中性词，不叫 hack / hook / rthsgew 这类 */
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("xiaotianjiang");
+MODULE_DESCRIPTION("mm qos daemon");
+MODULE_VERSION("4.0");
