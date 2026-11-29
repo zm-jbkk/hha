@@ -1,6 +1,6 @@
 #!/bin/bash
-# 自研驱动 my_rt_v4 云端编译脚本 v7
-# 关键改动：抓住 modpost 的真实命令行
+# 自研驱动 my_rt_v4 云端编译脚本 v8
+# 目的：2 分钟内抓出 modpost 到底在读哪个文件
 
 set -u
 set -o pipefail
@@ -17,7 +17,6 @@ wget -q https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
 sudo ./llvm.sh 17
 clang-17 --version
-ld.lld-17 --version
 
 echo "=============================================="
 echo "  [2/8] 拉取 AOSP android14-6.1 源码"
@@ -43,7 +42,7 @@ echo "=============================================="
 grep -c "define" include/generated/bounds.h || echo "0 defines"
 
 echo "=============================================="
-echo "  [6/8] 写入 symvers（两处都放）"
+echo "  [6/8] 写入 symvers"
 echo "=============================================="
 cat > /tmp/sym.raw <<'SYMEND'
 0x41ed3709 get_random_bytes vmlinux EXPORT_SYMBOL
@@ -92,29 +91,38 @@ cat > /tmp/sym.raw <<'SYMEND'
 0xea759d7f module_layout vmlinux EXPORT_SYMBOL
 SYMEND
 
-awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > rt_extra.symvers
-cp rt_extra.symvers "$GITHUB_WORKSPACE/rt_extra.symvers"
-cp rt_extra.symvers Module.symvers
+awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
+cp "$GITHUB_WORKSPACE/rt_extra.symvers" Module.symvers
 
 echo "行数 = $(wc -l < Module.symvers)  (必须 44)"
-echo "--- 第一行 od -c（必须是 \\t）---"
+echo "--- 第一行 od -c ---"
 head -1 Module.symvers | od -c | head -2
-echo "--- 第一行 cat -A（必须是 ^I 和 \$）---"
+echo "--- 第一行 cat -A ---"
 head -1 Module.symvers | cat -A
 
 echo "=============================================="
-echo "  [7/8] 编译模块（V=1 抓命令行）"
+echo "  [7/8] 编译模块"
 echo "=============================================="
 if ! make ARCH=arm64 LLVM=1 \
      M="$GITHUB_WORKSPACE" \
      KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" \
-     modules V=1 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
+     modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
-  echo "############## modpost 实际命令行 ##############"
-  grep -n "scripts/mod/modpost" "$GITHUB_WORKSPACE/build.log" | head -5 || true
-  echo "############## 错误摘录 ##############"
-  grep -nE "FATAL|fatal|parse error|undefined|Error 1|Error 2" "$GITHUB_WORKSPACE/build.log" | tail -20 || true
-  echo "############## 结束 ##############"
+  echo "@@@@@@@@@@@@@@ 完整诊断包（一锤定音）@@@@@@@@@@@@@@"
+  echo "--- 1) modpost 命令行（make -n 干跑抓）---"
+  make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" modules -n 2>&1 | grep -i "modpost" | head -5 || true
+  echo "--- 2) 模块目录 symvers 首行 ---"
+  head -1 "$GITHUB_WORKSPACE/rt_extra.symvers" | od -c | head -2 || true
+  echo "--- 3) 内核树 symvers 首行 ---"
+  head -1 Module.symvers | od -c | head -2 || true
+  echo "--- 4) 文件清单 ---"
+  ls -l "$GITHUB_WORKSPACE"/*.symvers 2>&1 || true
+  ls -l Module.symvers 2>&1 || true
+  echo "--- 5) vmlinux 存在吗 ---"
+  ls -l vmlinux 2>&1 || true
+  echo "--- 6) build.log 里所有 modpost 行 ---"
+  grep -n "modpost" "$GITHUB_WORKSPACE/build.log" | grep -vi "Makefile" | head -8 || true
+  echo "@@@@@@@@@@@@@@ 诊断包结束 @@@@@@@@@@@@@@"
   exit 1
 fi
 ls -l "$GITHUB_WORKSPACE"
