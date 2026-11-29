@@ -28,6 +28,7 @@ jobs:
           du -sh kernel-common
           echo "--- 版本 ---"
           head -5 kernel-common/Makefile
+          ls -l kernel-common/Makefile
 
       - name: 生成 defconfig
         run: |
@@ -37,38 +38,54 @@ jobs:
           make ARCH=arm64 LLVM=1 gki_defconfig
           ls -l .config
 
-      - name: modules_prepare（关键：生成真的 bounds.h / asm-offsets.h）
+      - name: modules_prepare（生成真 bounds.h / asm-offsets.h）
         run: |
           cd kernel-common
           export ARCH=arm64
           export PATH=/usr/lib/llvm-17/bin:$PATH
-          make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -30
+          time make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -20
 
-      - name: 检查 bounds.h 是否真的有内容
+      - name: 检查 bounds.h 是否有真内容
         run: |
-          echo "--- bounds.h ---"
+          echo "--- bounds.h 行数与 define 数 ---"
           wc -l kernel-common/include/generated/bounds.h
           grep -c "define" kernel-common/include/generated/bounds.h || echo "0 defines"
+          echo "--- bounds.h 内容 ---"
           head -40 kernel-common/include/generated/bounds.h
           echo "--- 关键常量 ---"
           grep -hE "SPINLOCK_SIZE|NR_PAGEFLAGS|LRU_GEN_WIDTH" kernel-common/include/generated/*.h || echo MISSING
 
-      - name: 编译模块（真 modpost + 我们的 extra.symvers）
+      - name: 装入我们的 Module.symvers（关键一步）
         run: |
+          cp $GITHUB_WORKSPACE/extra.symvers kernel-common/Module.symvers
+          echo "--- 换行检查（出现 ^M 就是 CRLF，会害死 modpost）---"
+          cat -A kernel-common/Module.symvers | head -4
+          echo "--- 行数 ---"
+          wc -l kernel-common/Module.symvers
+          echo "--- 原树是否自带 Module.symvers ---"
+          ls -l kernel-common/Module.symvers
+
+      - name: 编译模块（真 modpost）
+        run: |
+          set -o pipefail
           cd kernel-common
           export ARCH=arm64
           export PATH=/usr/lib/llvm-17/bin:$PATH
-          make ARCH=arm64 LLVM=1 \
-               M=$GITHUB_WORKSPACE \
-               KBUILD_EXTRA_SYMBOLS=$GITHUB_WORKSPACE/extra.symvers \
-               modules 2>&1 | tee $GITHUB_WORKSPACE/build.log
+          make ARCH=arm64 LLVM=1 M=$GITHUB_WORKSPACE modules 2>&1 | tee $GITHUB_WORKSPACE/build.log
           echo "=== 产物 ==="
-          ls -l $GITHUB_WORKSPACE/
+          ls -l $GITHUB_WORKSPACE/ || true
 
       - name: 指纹体检（三样必须齐）
         run: |
           cd $GITHUB_WORKSPACE
-          for f in *.ko; do
+          shopt -s nullglob
+          kos=(*.ko)
+          if [ ${#kos[@]} -eq 0 ]; then
+            echo "!!! 没有生成 .ko，下面是 build.log 尾部 !!!"
+            tail -80 build.log || true
+            exit 1
+          fi
+          for f in "${kos[@]}"; do
             echo "=============== $f ==============="
             ls -l "$f"
             file "$f"
@@ -78,7 +95,7 @@ jobs:
             readelf -SW "$f" | grep -E "BTF|__versions|build-id|modinfo|plt|ftrace_trampoline" || echo NONE
             echo "--- __versions 前几条 ---"
             readelf -x __versions "$f" 2>/dev/null | head -6 || echo NO_versions
-            echo "--- 未解析符号（这个区应该只剩内核 API）---"
+            echo "--- 未解析符号 ---"
             readelf -sW "$f" | awk '$7=="UND" && $8!="" {print $8}' | sort -u | head -40
           done
 
@@ -93,5 +110,5 @@ jobs:
             *.mod
             *.mod.c
             build.log
-            Module.symvers
+            extra.symvers
           if-no-files-found: warn
