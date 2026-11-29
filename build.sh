@@ -1,6 +1,6 @@
 #!/bin/bash
-# 自研驱动 my_rt_v4 云端编译脚本 v8
-# 目的：2 分钟内抓出 modpost 到底在读哪个文件
+# 自研驱动 my_rt_v4 云端编译脚本 v10
+# 关键修复：装 libelf-dev / dwarves，让 modules_prepare 能跑完
 
 set -u
 set -o pipefail
@@ -9,40 +9,56 @@ export ARCH=arm64
 export PATH=/usr/lib/llvm-17/bin:$PATH
 
 echo "=============================================="
-echo "  [1/8] 安装编译依赖"
+echo "  [1/7] 安装编译依赖（含 libelf-dev / dwarves）"
 echo "=============================================="
 sudo apt-get update
-sudo apt-get install -y build-essential flex bison libssl-dev bc zip xz-utils git curl python3 wget
+sudo apt-get install -y build-essential flex bison libssl-dev bc zip xz-utils \
+                        git curl python3 wget libelf-dev dwarves
+echo "--- 检查关键工具 ---"
+ls -l /usr/include/libelf.h || echo "!!! libelf.h 缺失 !!!"
+which pahole && pahole --version || echo "pahole 缺失"
 wget -q https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
 sudo ./llvm.sh 17
 clang-17 --version
 
 echo "=============================================="
-echo "  [2/8] 拉取 AOSP android14-6.1 源码"
+echo "  [2/7] 拉取 AOSP android14-6.1 源码"
 echo "=============================================="
 git clone --depth 1 -b android14-6.1 https://android.googlesource.com/kernel/common kernel-common || exit 1
 du -sh kernel-common
-
 cd kernel-common || exit 1
 
 echo "=============================================="
-echo "  [3/8] defconfig"
+echo "  [3/7] defconfig"
 echo "=============================================="
 make ARCH=arm64 LLVM=1 gki_defconfig || exit 1
 
 echo "=============================================="
-echo "  [4/8] modules_prepare"
+echo "  [4/7] modules_prepare（这次必须成功）"
 echo "=============================================="
-make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -10
+if ! make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tee /tmp/prep.log | tail -15; then
+  echo ""
+  echo "############## modules_prepare 失败，最后 40 行 ##############"
+  tail -40 /tmp/prep.log || true
+  echo "############## 结束 ##############"
+  exit 1
+fi
+echo "modules_prepare 成功"
 
 echo "=============================================="
-echo "  [5/8] 检查 bounds.h"
+echo "  [5/7] 检查 bounds.h（必须 >= 20 个 define）"
 echo "=============================================="
-grep -c "define" include/generated/bounds.h || echo "0 defines"
+CNT=$(grep -c "define" include/generated/bounds.h || echo 0)
+echo "bounds.h define 数 = $CNT"
+head -20 include/generated/bounds.h
+if [ "$CNT" -lt 20 ]; then
+  echo "!!! bounds.h 依然是空壳，modules_prepare 没真正完成 !!!"
+  exit 1
+fi
 
 echo "=============================================="
-echo "  [6/8] 写入 symvers"
+echo "  [6/7] 写入 symvers 并编译模块"
 echo "=============================================="
 cat > /tmp/sym.raw <<'SYMEND'
 0x41ed3709 get_random_bytes vmlinux EXPORT_SYMBOL
@@ -93,42 +109,25 @@ SYMEND
 
 awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
 cp "$GITHUB_WORKSPACE/rt_extra.symvers" Module.symvers
+echo "symvers 行数 = $(wc -l < Module.symvers)"
 
-echo "行数 = $(wc -l < Module.symvers)  (必须 44)"
-echo "--- 第一行 od -c ---"
-head -1 Module.symvers | od -c | head -2
-echo "--- 第一行 cat -A ---"
-head -1 Module.symvers | cat -A
-
-echo "=============================================="
-echo "  [7/8] 编译模块"
-echo "=============================================="
 if ! make ARCH=arm64 LLVM=1 \
      M="$GITHUB_WORKSPACE" \
      KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" \
      modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
-  echo "@@@@@@@@@@@@@@ 完整诊断包（一锤定音）@@@@@@@@@@@@@@"
-  echo "--- 1) modpost 命令行（make -n 干跑抓）---"
-  make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" modules -n 2>&1 | grep -i "modpost" | head -5 || true
-  echo "--- 2) 模块目录 symvers 首行 ---"
-  head -1 "$GITHUB_WORKSPACE/rt_extra.symvers" | od -c | head -2 || true
-  echo "--- 3) 内核树 symvers 首行 ---"
-  head -1 Module.symvers | od -c | head -2 || true
-  echo "--- 4) 文件清单 ---"
-  ls -l "$GITHUB_WORKSPACE"/*.symvers 2>&1 || true
-  ls -l Module.symvers 2>&1 || true
-  echo "--- 5) vmlinux 存在吗 ---"
-  ls -l vmlinux 2>&1 || true
-  echo "--- 6) build.log 里所有 modpost 行 ---"
-  grep -n "modpost" "$GITHUB_WORKSPACE/build.log" | grep -vi "Makefile" | head -8 || true
-  echo "@@@@@@@@@@@@@@ 诊断包结束 @@@@@@@@@@@@@@"
+  echo "@@@@@@@@@@@@@@ 编译失败诊断 @@@@@@@@@@@@@@"
+  echo "--- bounds.h define 数 ---"; grep -c "define" include/generated/bounds.h || true
+  echo "--- vmlinux ---"; ls -l vmlinux 2>&1 || true
+  echo "--- 错误摘录 ---"
+  grep -nE "FATAL|fatal|parse error|undefined|Error 1" "$GITHUB_WORKSPACE/build.log" | tail -15 || true
+  echo "@@@@@@@@@@@@@@ 结束 @@@@@@@@@@@@@@"
   exit 1
 fi
 ls -l "$GITHUB_WORKSPACE"
 
 echo "=============================================="
-echo "  [8/8] 指纹体检"
+echo "  [7/7] 指纹体检"
 echo "=============================================="
 cd "$GITHUB_WORKSPACE" || exit 1
 shopt -s nullglob
@@ -145,6 +144,8 @@ for f in "${kos[@]}"; do
   modinfo "$f" || true
   readelf -SW "$f" | grep -E "BTF|__versions|build-id|modinfo|plt|ftrace_trampoline" || echo "NONE"
   readelf -x __versions "$f" 2>/dev/null | head -6 || echo "NO_versions"
+  echo "--- 未解析符号 ---"
+  readelf -sW "$f" | awk '$7=="UND" && $8!="" {print $8}' | sort -u | head -40
 done
 
 echo "=============================================="
