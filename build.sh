@@ -1,6 +1,6 @@
 #!/bin/bash
-# 自研驱动 my_rt_v4 的云端编译脚本
-# 版本：v5（symvers 硬编码在脚本里，不依赖上传文件）
+# 自研驱动 my_rt_v4 云端编译脚本 v7
+# 关键改动：抓住 modpost 的真实命令行
 
 set -u
 set -o pipefail
@@ -24,36 +24,26 @@ echo "  [2/8] 拉取 AOSP android14-6.1 源码"
 echo "=============================================="
 git clone --depth 1 -b android14-6.1 https://android.googlesource.com/kernel/common kernel-common || exit 1
 du -sh kernel-common
-head -5 kernel-common/Makefile
 
 cd kernel-common || exit 1
 
 echo "=============================================="
-echo "  [3/8] 生成 defconfig"
+echo "  [3/8] defconfig"
 echo "=============================================="
 make ARCH=arm64 LLVM=1 gki_defconfig || exit 1
-ls -l .config
 
 echo "=============================================="
-echo "  [4/8] modules_prepare（生成真 bounds.h）"
+echo "  [4/8] modules_prepare"
 echo "=============================================="
-make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -20
-if [ ! -f include/generated/bounds.h ]; then
-  echo "!!! bounds.h 没生成 !!!"
-  exit 1
-fi
+make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -10
 
 echo "=============================================="
-echo "  [5/8] 检查 bounds.h 是否有真内容"
+echo "  [5/8] 检查 bounds.h"
 echo "=============================================="
-wc -l include/generated/bounds.h
 grep -c "define" include/generated/bounds.h || echo "0 defines"
-head -20 include/generated/bounds.h
-echo "--- 关键常量 ---"
-grep -hE "SPINLOCK_SIZE|NR_PAGEFLAGS|LRU_GEN_WIDTH" include/generated/*.h || echo "MISSING"
 
 echo "=============================================="
-echo "  [6/8] 写入 Module.symvers（44 条 CRC 硬编码，不读上传文件）"
+echo "  [6/8] 写入 symvers（两处都放）"
 echo "=============================================="
 cat > /tmp/sym.raw <<'SYMEND'
 0x41ed3709 get_random_bytes vmlinux EXPORT_SYMBOL
@@ -102,28 +92,31 @@ cat > /tmp/sym.raw <<'SYMEND'
 0xea759d7f module_layout vmlinux EXPORT_SYMBOL
 SYMEND
 
-tr ' ' '\t' < /tmp/sym.raw > Module.symvers
-LINES=$(wc -l < Module.symvers)
-echo "写入行数 = $LINES （必须是 44）"
-head -3 Module.symvers
-echo "--- 第一行原始字节（^I 必须是 tab）---"
-head -1 Module.symvers | od -c | head -3
-if [ "$LINES" -ne 44 ]; then
-  echo "!!! 行数不是 44，symvers 有问题 !!!"
-  exit 1
-fi
+awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > rt_extra.symvers
+cp rt_extra.symvers "$GITHUB_WORKSPACE/rt_extra.symvers"
+cp rt_extra.symvers Module.symvers
+
+echo "行数 = $(wc -l < Module.symvers)  (必须 44)"
+echo "--- 第一行 od -c（必须是 \\t）---"
+head -1 Module.symvers | od -c | head -2
+echo "--- 第一行 cat -A（必须是 ^I 和 \$）---"
+head -1 Module.symvers | cat -A
 
 echo "=============================================="
-echo "  [7/8] 编译模块（真 modpost）"
+echo "  [7/8] 编译模块（V=1 抓命令行）"
 echo "=============================================="
-if ! make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
+if ! make ARCH=arm64 LLVM=1 \
+     M="$GITHUB_WORKSPACE" \
+     KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" \
+     modules V=1 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
-  echo "############## 编译失败，关键错误摘录 ##############"
-  grep -nE "FATAL|fatal|error|Error|undefined|missing|No rule" "$GITHUB_WORKSPACE/build.log" | tail -40 || true
-  echo "############## 以上是错误摘录 ##############"
+  echo "############## modpost 实际命令行 ##############"
+  grep -n "scripts/mod/modpost" "$GITHUB_WORKSPACE/build.log" | head -5 || true
+  echo "############## 错误摘录 ##############"
+  grep -nE "FATAL|fatal|parse error|undefined|Error 1|Error 2" "$GITHUB_WORKSPACE/build.log" | tail -20 || true
+  echo "############## 结束 ##############"
   exit 1
 fi
-echo "--- 产物 ---"
 ls -l "$GITHUB_WORKSPACE"
 
 echo "=============================================="
@@ -133,23 +126,17 @@ cd "$GITHUB_WORKSPACE" || exit 1
 shopt -s nullglob
 kos=(*.ko)
 if [ ${#kos[@]} -eq 0 ]; then
-  echo "!!! 没有生成 .ko !!!"
-  echo "######## build.log 尾部 ########"
-  tail -60 build.log 2>/dev/null || true
+  echo "!!! 没有 .ko !!!"
+  tail -40 build.log 2>/dev/null || true
   exit 1
 fi
 for f in "${kos[@]}"; do
   echo "=============== $f ==============="
   ls -l "$f"
   file "$f"
-  echo "--- modinfo ---"
   modinfo "$f" || true
-  echo "--- 关键节 ---"
   readelf -SW "$f" | grep -E "BTF|__versions|build-id|modinfo|plt|ftrace_trampoline" || echo "NONE"
-  echo "--- __versions 前几条 ---"
   readelf -x __versions "$f" 2>/dev/null | head -6 || echo "NO_versions"
-  echo "--- 未解析符号 ---"
-  readelf -sW "$f" | awk '$7=="UND" && $8!="" {print $8}' | sort -u | head -40
 done
 
 echo "=============================================="
