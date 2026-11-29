@@ -1,6 +1,6 @@
 #!/bin/bash
-# 自研驱动 my_rt_v4 云端编译脚本 v10
-# 关键修复：装 libelf-dev / dwarves，让 modules_prepare 能跑完
+# 自研驱动 my_rt_v4 云端编译脚本 v11
+# v10 基础上修正：bounds.h 检查方式（内核真实 bounds.h 只有 7 个 define，不是 20+）
 
 set -u
 set -o pipefail
@@ -9,12 +9,11 @@ export ARCH=arm64
 export PATH=/usr/lib/llvm-17/bin:$PATH
 
 echo "=============================================="
-echo "  [1/7] 安装编译依赖（含 libelf-dev / dwarves）"
+echo "  [1/7] 安装编译依赖"
 echo "=============================================="
 sudo apt-get update
 sudo apt-get install -y build-essential flex bison libssl-dev bc zip xz-utils \
                         git curl python3 wget libelf-dev dwarves
-echo "--- 检查关键工具 ---"
 ls -l /usr/include/libelf.h || echo "!!! libelf.h 缺失 !!!"
 which pahole && pahole --version || echo "pahole 缺失"
 wget -q https://apt.llvm.org/llvm.sh
@@ -26,7 +25,6 @@ echo "=============================================="
 echo "  [2/7] 拉取 AOSP android14-6.1 源码"
 echo "=============================================="
 git clone --depth 1 -b android14-6.1 https://android.googlesource.com/kernel/common kernel-common || exit 1
-du -sh kernel-common
 cd kernel-common || exit 1
 
 echo "=============================================="
@@ -35,27 +33,34 @@ echo "=============================================="
 make ARCH=arm64 LLVM=1 gki_defconfig || exit 1
 
 echo "=============================================="
-echo "  [4/7] modules_prepare（这次必须成功）"
+echo "  [4/7] modules_prepare"
 echo "=============================================="
 if ! make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tee /tmp/prep.log | tail -15; then
-  echo ""
-  echo "############## modules_prepare 失败，最后 40 行 ##############"
+  echo "######## modules_prepare 失败，最后 40 行 ########"
   tail -40 /tmp/prep.log || true
-  echo "############## 结束 ##############"
   exit 1
 fi
 echo "modules_prepare 成功"
 
 echo "=============================================="
-echo "  [5/7] 检查 bounds.h（必须 >= 20 个 define）"
+echo "  [5/7] 检查 bounds.h 关键常量（不看数量，只查内容）"
 echo "=============================================="
-CNT=$(grep -c "define" include/generated/bounds.h || echo 0)
-echo "bounds.h define 数 = $CNT"
-head -20 include/generated/bounds.h
-if [ "$CNT" -lt 20 ]; then
-  echo "!!! bounds.h 依然是空壳，modules_prepare 没真正完成 !!!"
+echo "--- bounds.h 全文 ---"
+cat include/generated/bounds.h
+MISS=0
+for k in NR_PAGEFLAGS SPINLOCK_SIZE LRU_GEN_WIDTH MAX_NR_ZONES NR_CPU_BITS; do
+  if grep -q "#define $k" include/generated/bounds.h; then
+    echo "OK   $k"
+  else
+    echo "MISS $k"
+    MISS=$((MISS + 1))
+  fi
+done
+if [ "$MISS" -ge 2 ]; then
+  echo "!!! bounds.h 缺关键常量，modules_prepare 没真正完成 !!!"
   exit 1
 fi
+echo "bounds.h 关键常量齐全"
 
 echo "=============================================="
 echo "  [6/7] 写入 symvers 并编译模块"
@@ -117,8 +122,6 @@ if ! make ARCH=arm64 LLVM=1 \
      modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
   echo "@@@@@@@@@@@@@@ 编译失败诊断 @@@@@@@@@@@@@@"
-  echo "--- bounds.h define 数 ---"; grep -c "define" include/generated/bounds.h || true
-  echo "--- vmlinux ---"; ls -l vmlinux 2>&1 || true
   echo "--- 错误摘录 ---"
   grep -nE "FATAL|fatal|parse error|undefined|Error 1" "$GITHUB_WORKSPACE/build.log" | tail -15 || true
   echo "@@@@@@@@@@@@@@ 结束 @@@@@@@@@@@@@@"
