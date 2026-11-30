@@ -1,6 +1,6 @@
 #!/bin/bash
-# 自研驱动 my_rt_v4 云端编译脚本 v11
-# v10 基础上修正：bounds.h 检查方式（内核真实 bounds.h 只有 7 个 define，不是 20+）
+# 自研驱动 my_rt_v4 云端编译脚本 v12
+# 关键改动：不再往 kernel-common 写 Module.symvers（避免和 -o 输出同名冲突）
 
 set -u
 set -o pipefail
@@ -15,7 +15,6 @@ sudo apt-get update
 sudo apt-get install -y build-essential flex bison libssl-dev bc zip xz-utils \
                         git curl python3 wget libelf-dev dwarves
 ls -l /usr/include/libelf.h || echo "!!! libelf.h 缺失 !!!"
-which pahole && pahole --version || echo "pahole 缺失"
 wget -q https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
 sudo ./llvm.sh 17
@@ -35,35 +34,18 @@ make ARCH=arm64 LLVM=1 gki_defconfig || exit 1
 echo "=============================================="
 echo "  [4/7] modules_prepare"
 echo "=============================================="
-if ! make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tee /tmp/prep.log | tail -15; then
-  echo "######## modules_prepare 失败，最后 40 行 ########"
+if ! make ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tee /tmp/prep.log | tail -10; then
   tail -40 /tmp/prep.log || true
   exit 1
 fi
 echo "modules_prepare 成功"
-
-echo "=============================================="
-echo "  [5/7] 检查 bounds.h 关键常量（不看数量，只查内容）"
-echo "=============================================="
-echo "--- bounds.h 全文 ---"
-cat include/generated/bounds.h
-MISS=0
-for k in NR_PAGEFLAGS SPINLOCK_SIZE LRU_GEN_WIDTH MAX_NR_ZONES NR_CPU_BITS; do
-  if grep -q "#define $k" include/generated/bounds.h; then
-    echo "OK   $k"
-  else
-    echo "MISS $k"
-    MISS=$((MISS + 1))
-  fi
+echo "--- bounds.h 关键常量 ---"
+for k in NR_PAGEFLAGS SPINLOCK_SIZE LRU_GEN_WIDTH; do
+  grep -q "#define $k" include/generated/bounds.h && echo "OK $k" || { echo "MISS $k"; exit 1; }
 done
-if [ "$MISS" -ge 2 ]; then
-  echo "!!! bounds.h 缺关键常量，modules_prepare 没真正完成 !!!"
-  exit 1
-fi
-echo "bounds.h 关键常量齐全"
 
 echo "=============================================="
-echo "  [6/7] 写入 symvers 并编译模块"
+echo "  [5/7] 生成 rt_extra.symvers（只放这一个）"
 echo "=============================================="
 cat > /tmp/sym.raw <<'SYMEND'
 0x41ed3709 get_random_bytes vmlinux EXPORT_SYMBOL
@@ -113,17 +95,33 @@ cat > /tmp/sym.raw <<'SYMEND'
 SYMEND
 
 awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
-cp "$GITHUB_WORKSPACE/rt_extra.symvers" Module.symvers
-echo "symvers 行数 = $(wc -l < Module.symvers)"
+SYMF="$GITHUB_WORKSPACE/rt_extra.symvers"
+echo "行数 = $(wc -l < "$SYMF")"
+BAD=$(awk 'NF!=4' "$SYMF" | wc -l)
+echo "坏行数(应=0) = $BAD"
+if [ "$BAD" -gt 0 ]; then
+  echo "--- 坏行长这样 ---"
+  awk 'NF!=4 {print NR": "$0}' "$SYMF" | head -5
+  exit 1
+fi
+echo "--- 前 3 行 od -c ---"
+head -3 "$SYMF" | od -c
+echo "--- 第一行 CRC 字段长度检查 ---"
+awk 'NR<=3 {print NR": CRC=" $1 " 符号=" $2 " 长度=" length($1)}' "$SYMF"
 
+echo "=============================================="
+echo "  [6/7] 编译模块"
+echo "=============================================="
 if ! make ARCH=arm64 LLVM=1 \
      M="$GITHUB_WORKSPACE" \
-     KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/rt_extra.symvers" \
+     KBUILD_EXTRA_SYMBOLS="$SYMF" \
      modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
   echo "@@@@@@@@@@@@@@ 编译失败诊断 @@@@@@@@@@@@@@"
+  echo "--- modpost 命令行 ---"
+  make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE" KBUILD_EXTRA_SYMBOLS="$SYMF" modules -n 2>&1 | grep -o "modpost.*" | head -3 || true
   echo "--- 错误摘录 ---"
-  grep -nE "FATAL|fatal|parse error|undefined|Error 1" "$GITHUB_WORKSPACE/build.log" | tail -15 || true
+  grep -nE "FATAL|fatal|parse error|undefined" "$GITHUB_WORKSPACE/build.log" | tail -10 || true
   echo "@@@@@@@@@@@@@@ 结束 @@@@@@@@@@@@@@"
   exit 1
 fi
