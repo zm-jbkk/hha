@@ -247,7 +247,7 @@ static __maybe_unused unsigned long rt_pud_to_phys(pud_t *pud, unsigned long va)
  * 这里只做一次减法：virt = phys - memstart_addr + PAGE_OFFSET，就是 __va 宏。
  * 先 pfn_is_map_memory 校验，防止拿到不在 linear map 的物理页乱读。
  */
-static unsigned long rt_phys_to_kva(unsigned long phys)
+static __maybe_unused unsigned long rt_phys_to_kva(unsigned long phys)
 {
 	unsigned long pfn = __phys_to_pfn(phys);
 
