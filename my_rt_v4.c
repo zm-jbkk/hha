@@ -35,7 +35,8 @@
  *   实际只引用 25 条，25/25 全命中。
  *
  * 【ioctl 协议】裸值，参数统一 32 字节：
- *   struct rt_req { u32 pid; u32 pad; u64 addr; u64 len; u64 out; }
+ *   struct rt_req { u32 pid; u32 pad; u64 addr; u64 out; u64 len; }
+ *   ↑ 注意：out（用户缓冲区）在 len（长度）前面，别写反
  *   0x800 INIT   addr 当密钥，第一次设定，之后必须带同一个
  *   0x801 READ   addr=目标虚拟地址 len=长度 out=用户缓冲区
  *   0x802 WRITE  同 READ（默认不编译）
@@ -77,8 +78,8 @@ struct rt_req {
 	__u32 pid;   /* 目标进程 pid */
 	__u32 pad;   /* 占位，保证后面的 u64 是 8 字节对齐 */
 	__u64 addr;  /* 目标虚拟地址；INIT 时这个字段当密钥用 */
+	__u64 out;   /* 用户态缓冲区指针（★ 必须排在 len 前面，实测协议如此） */
 	__u64 len;   /* 要读/写的长度 */
-	__u64 out;   /* 用户态缓冲区指针 */
 };
 
 /* 0x803 查询返回的结构 */
