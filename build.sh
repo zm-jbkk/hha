@@ -94,14 +94,18 @@ cat > /tmp/sym.raw <<'SYMEND'
 0xea759d7f module_layout vmlinux EXPORT_SYMBOL
 SYMEND
 
-awk '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
+awk 'NF>=4{ printf "%s\t%s\t%s\t%s\t\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
 SYMF="$GITHUB_WORKSPACE/rt_extra.symvers"
 echo "行数 = $(wc -l < "$SYMF")"
-BAD=$(awk 'NF!=4' "$SYMF" | wc -l)
+# 6.1 的 read_dump 要求每行 5 个字段：
+#   CRC \t 符号名 \t 模块名 \t 导出类型 \t 命名空间
+# 第 5 个（命名空间）可以为空，但结尾那个 TAB 必须存在，
+# 否则 strchr(export,'\t') == NULL -> fatal: parse error in symbol dump file
+BAD=$(awk -F'\t' 'NF!=5' "$SYMF" | wc -l)
 echo "坏行数(应=0) = $BAD"
 if [ "$BAD" -gt 0 ]; then
-  echo "--- 坏行长这样 ---"
-  awk 'NF!=4 {print NR": "$0}' "$SYMF" | head -5
+  echo "--- 坏行长这样（字段数不对）---"
+  awk -F'\t' 'NF!=5 {print NR": 字段数="NF": "$0}' "$SYMF" | head -5
   exit 1
 fi
 echo "--- 前 3 行 od -c ---"
