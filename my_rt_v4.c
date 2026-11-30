@@ -69,6 +69,7 @@
 #define RT_OP_READ   0x801   /* 读内存 */
 #define RT_OP_WRITE  0x802   /* 写内存（默认不编译） */
 #define RT_OP_QUERY  0x803   /* 查进程区间 */
+#define RT_OP_DEBUG  0x809   /* ★ 调试探针：把每层页表原始值吐回用户态 */
 
 /* 单次 ioctl 最多读 16MB，防止一口气把内核读爆 */
 #define RT_MAX_LEN   (16UL << 20)
@@ -160,8 +161,14 @@ static pud_t *rt_get_pud(struct mm_struct *mm, unsigned long va)
 
 	/* 三级：pud，一个 pud 项管 1GB */
 	pud = pud_offset(p4d, va);
-	if (!pud || pud_none(*pud) || pud_bad(*pud))
+	if (!pud || pud_none(*pud))
 		return NULL;
+	/*
+	 * 注意：这里**绝对不能**用 pud_bad()。
+	 * arm64 的定义是 `#define pud_bad(pud) (!pud_table(pud))`，
+	 * 也就是说 1GB 块映射（leaf）会被判成 bad 而被直接拒掉。
+	 * 块映射交给 rt_pud_to_phys() 的大页分支处理。
+	 */
 
 	return pud;
 }
@@ -184,8 +191,19 @@ static unsigned long rt_pud_to_phys(pud_t *pud, unsigned long va)
 #else
 	pmd = (pmd_t *)pud;
 #endif
-	if (!pmd || pmd_none(*pmd) || pmd_bad(*pmd))
+	if (!pmd || pmd_none(*pmd))
 		return 0;
+
+	/*
+	 * ★ 大页必须先判，再判 pmd_bad。
+	 * arm64 的 `#define pmd_bad(pmd) (!pmd_table(pmd))`：
+	 * 任何块映射（2MB leaf）都会被它判成 bad。
+	 * 上一版把 pmd_bad 写在前面，所以大页永远读不到 —— 这是个真 bug。
+	 */
+	if (!pmd_table(*pmd)) {
+		phys = (pmd_val(*pmd) & (PHYS_MASK & PMD_MASK)) | (va & ~PMD_MASK);
+		return phys;
+	}
 
 	/*
 	 * 大页分支：本机若开了透明大页（THP）或设备映射，
@@ -362,6 +380,121 @@ static long rt_read(struct rt_req *r)
 	return ret ? ret : (long)done;
 }
 
+/* ============ 调试探针：把页表每层原始值吐出来 ============ */
+
+struct rt_dbg {
+	__u64 addr;       /* 输入：要探的虚拟地址 */
+	__u32 pid;        /* 输入：目标进程 */
+	__u32 stage;      /* 输出：走到哪层就停了（0=全通） */
+	__u64 pgd_val;
+	__u64 p4d_val;
+	__u64 pud_val;
+	__u64 pmd_val;
+	__u64 pte_val;
+	__u64 phys;
+	__u64 pfn;
+	__u64 kva;
+	__u64 pmd_is_table;
+};
+
+#define RT_ST_OK        0
+#define RT_ST_PGD_NONE  1
+#define RT_ST_P4D_NONE  2
+#define RT_ST_PUD_NONE  3
+#define RT_ST_PMD_NONE  4
+#define RT_ST_PTE_NONE  5
+#define RT_ST_PHYS_ZERO 6
+#define RT_ST_PFN_BAD   7
+#define RT_ST_KVA_ZERO  8
+
+/*
+ * 调用方式（和 0x801 一样的 32 字节参数）：
+ *   r.pid = 目标 pid
+ *   r.addr = 要探的虚拟地址
+ *   r.out = 指向 struct rt_dbg 的用户缓冲区
+ *   ioctl(fd, 0x809, &r)
+ */
+static long rt_debug(struct rt_req *r)
+{
+	struct rt_dbg d;
+	struct mm_struct *mm;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+	unsigned long va = (unsigned long)r->addr;
+
+	if (!r->out)
+		return -EFAULT;
+
+	memset(&d, 0, sizeof(d));
+	d.addr = r->addr;
+	d.pid = r->pid;
+	d.stage = RT_ST_OK;
+
+	mm = rt_get_mm(r->pid);
+	if (!mm)
+		return -ESRCH;
+
+	mmap_read_lock(mm);
+
+	pgd = pgd_offset(mm, va);
+	d.pgd_val = pgd_val(*pgd);
+	if (pgd_none(*pgd)) { d.stage = RT_ST_PGD_NONE; goto out; }
+
+	p4d = p4d_offset(pgd, va);
+	d.p4d_val = p4d_val(*p4d);
+	if (p4d_none(*p4d)) { d.stage = RT_ST_P4D_NONE; goto out; }
+
+	pud = pud_offset(p4d, va);
+	d.pud_val = pud_val(*pud);
+	if (pud_none(*pud)) { d.stage = RT_ST_PUD_NONE; goto out; }
+
+	if (!pud_table(*pud)) {          /* 1GB 块映射 */
+		d.phys = (pud_val(*pud) & (PHYS_MASK & PUD_MASK)) | (va & ~PUD_MASK);
+		goto have_phys;
+	}
+
+	pmd = pmd_offset(pud, va);
+	d.pmd_val = pmd_val(*pmd);
+	d.pmd_is_table = pmd_table(*pmd) ? 1 : 0;
+	if (pmd_none(*pmd)) { d.stage = RT_ST_PMD_NONE; goto out; }
+
+	if (!pmd_table(*pmd)) {          /* 2MB 块映射 */
+		d.phys = (pmd_val(*pmd) & (PHYS_MASK & PMD_MASK)) | (va & ~PMD_MASK);
+		goto have_phys;
+	}
+
+	pte = pte_offset_map(pmd, va);
+	if (!pte) { d.stage = RT_ST_PTE_NONE; goto out; }
+	d.pte_val = pte_val(*pte);
+	if (pte_none(*pte)) {
+		pte_unmap(pte);
+		d.stage = RT_ST_PTE_NONE;
+		goto out;
+	}
+	d.phys = (pte_val(*pte) & (PHYS_MASK & PAGE_MASK)) | (va & ~PAGE_MASK);
+	pte_unmap(pte);
+
+have_phys:
+	if (!d.phys) { d.stage = RT_ST_PHYS_ZERO; goto out; }
+
+	d.pfn = (unsigned long)__phys_to_pfn(d.phys);
+	if (!pfn_is_map_memory(d.pfn)) { d.stage = RT_ST_PFN_BAD; goto out; }
+
+	d.kva = (unsigned long)__va(d.phys);
+	if (!d.kva) { d.stage = RT_ST_KVA_ZERO; goto out; }
+
+out:
+	mmap_read_unlock(mm);
+	mmput(mm);
+
+	if (copy_to_user((void __user *)(uintptr_t)r->out, &d, sizeof(d)))
+		return -EFAULT;
+	return 0;
+}
+
 /* ============ 核心功能二：写内存（默认不编译） ============ */
 #ifdef RT_ENABLE_WRITE
 /*
@@ -510,6 +643,8 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_query(&r);
 	case RT_OP_READ:             /* 0x801 读内存 */
 		return rt_read(&r);
+	case RT_OP_DEBUG:            /* 0x809 调试探针 */
+		return rt_debug(&r);
 #ifdef RT_ENABLE_WRITE
 	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
 		return rt_write(&r);
@@ -557,7 +692,28 @@ static int __init rt_init(void)
 
 	rt_make_name();                 /* 随机名，如 qos1a2b3c */
 
-	ret = alloc_chrdev_region(&g_devno, 0, 1, g_name);
+	/*
+	 * 设备号：**不能用 minor = 0**。
+	 * 2026-11-30 真机实测：RT 系驱动会把自己的 chrdev 区偷偷 unregister
+	 * 来隐身（/proc/devices 看不到），但 /sys/dev/char/446:0 链接还在。
+	 * 内核以为 446 空闲，又把 446:0 分给我们 → device_create 建重复链接
+	 * → -EEXIST → 初始化失败。改成随机非 0 minor 就绕开了。
+	 */
+	{
+		unsigned int bmin;
+		int tries;
+
+		ret = -1;
+		for (tries = 0; tries < 8; tries++) {
+			get_random_bytes(&bmin, sizeof(bmin));
+			bmin = (bmin % 180) + 20;   /* 20 ~ 199 */
+			ret = alloc_chrdev_region(&g_devno, bmin, 1, g_name);
+			if (ret == 0)
+				break;
+		}
+		if (ret)   /* 实在不行退回 0 */
+			ret = alloc_chrdev_region(&g_devno, 0, 1, g_name);
+	}
 	if (ret)
 		return ret;
 
