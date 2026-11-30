@@ -70,6 +70,21 @@
 #define RT_OP_WRITE  0x802   /* 写内存（默认不编译） */
 #define RT_OP_QUERY  0x803   /* 查进程区间 */
 #define RT_OP_DEBUG  0x809   /* ★ 调试探针：把每层页表原始值吐回用户态 */
+#define RT_OP_HIDE       0x80A  /* ★ 隐藏开关：addr=1 藏 / addr=0 显示（可反复切） */
+#define RT_OP_HIDE_FINAL 0x80B  /* ★ 彻底隐藏：连 /sys/module 一起抹，不可逆 */
+
+/*
+ * 自隐藏默认**关闭**（2026-11-30 决定）。
+ *
+ * 理由：开着的话 insmod 之后就摘链了，rmmod 再也找不到它，
+ *   调试阶段每次迭代都得重启手机，成本太高。
+ *
+ * 现在两种用法：
+ *   1. 运行时：先 insmod（可见、可测、可卸），确认没问题后
+ *      对设备发一次 ioctl 0x80A → 立刻从 /proc/modules、
+ *      /proc/kallsyms、/sys/module 里消失。
+ *   2. 编译时：加 -DRT_SELF_HIDE，init 里直接藏（生产版用）。
+ */
 
 /* 单次 ioctl 最多读 16MB，防止一口气把内核读爆 */
 #define RT_MAX_LEN   (16UL << 20)
@@ -93,8 +108,6 @@ struct rt_info {
 /* ============ 全局状态 ============ */
 static dev_t          g_devno;    /* 内核分配的主/次设备号 */
 static struct cdev    g_cdev;     /* 字符设备对象 */
-static struct class  *g_cls;      /* 对应 /sys/class/qosXXXX */
-static struct device *g_dev;      /* 对应 /dev/qosXXXX */
 static char           g_name[12]; /* 随机设备名：qos + 6 位 hex + 结尾 0 */
 static unsigned long  g_key;      /* 密钥（INIT 时设定） */
 static bool           g_keyed;    /* 是否已经设定过密钥 */
@@ -412,6 +425,65 @@ static long rt_read(struct rt_req *r)
 	return ret ? ret : (long)done;
 }
 
+/* ============ 运行时隐藏 / 显示开关（ioctl 0x80A、0x80B） ============ */
+static struct list_head *g_hide_prev;   /* 摘链前自己前面的节点，用于插回去 */
+static int g_hide_state;                /* 0=可见  1=已摘链  2=彻底隐藏 */
+
+/*
+ * 隐藏开关（可逆）
+ *   on = 1 → 从 modules 链表摘掉：/proc/modules 消失，/proc/kallsyms 同时归零
+ *   on = 0 → 插回原位置：两个地方都恢复
+ *
+ * 恢复靠摘链前记住的 prev：list_add_rcu(new, prev) 会把自己插回 prev 后面。
+ * 用 RCU 版本是因为 modules 链表由 RCU 保护（kallsyms 就在遍历它），
+ * 普通 list_del 会把 next/prev 改动暴露给并发读者，本机 panic_on_oops=1 一次就重启。
+ */
+static long rt_hide_toggle(unsigned long on)
+{
+	if (g_hide_state == 2)
+		return -EPERM;          /* 已经彻底隐藏，回不去了 */
+
+	if (on) {
+		if (g_hide_state == 1)
+			return 0;
+		g_hide_prev = THIS_MODULE->list.prev;
+		list_del_rcu(&THIS_MODULE->list);
+		g_hide_state = 1;
+	} else {
+		if (g_hide_state != 1)
+			return 0;
+		if (g_hide_prev)
+			list_add_rcu(&THIS_MODULE->list, g_hide_prev);
+		g_hide_state = 0;
+	}
+	return 0;
+}
+
+/*
+ * 彻底隐藏（不可逆）
+ * 多做的 kobject_del 会把 /sys/module/<名字> 一起抹掉。
+ * 抹掉之后 rmmod 找不到、也补不回来，只能重启。
+ */
+static long rt_hide_final(void)
+{
+	/*
+	 * 三步把能藏的全藏掉：
+	 *   kobject_del        → /sys/module/<名字> 消失
+	 *   list_del_rcu       → /proc/modules、/proc/kallsyms 消失
+	 *   unregister_chrdev  → /proc/devices 里那一行也消失
+	 *
+	 * 剩下唯一痕迹：/dev/<名字> 这个节点本身。
+	 * 那是客户端必须用的入口，藏不了。
+	 *
+	 * 没建 class/device，所以本来就 /sys/class、/sys/dev/char 无痕。
+	 */
+	kobject_del(&THIS_MODULE->mkobj.kobj);
+	list_del_rcu(&THIS_MODULE->list);
+	unregister_chrdev_region(g_devno, 1);
+	g_hide_state = 2;
+	return 0;
+}
+
 /* ============ 调试探针：把页表每层原始值吐出来 ============ */
 
 struct rt_dbg {
@@ -677,6 +749,10 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_read(&r);
 	case RT_OP_DEBUG:            /* 0x809 调试探针 */
 		return rt_debug(&r);
+	case RT_OP_HIDE:             /* 0x80A 隐藏开关（addr: 1=藏 0=显示） */
+		return rt_hide_toggle((unsigned long)r.addr);
+	case RT_OP_HIDE_FINAL:       /* 0x80B 彻底隐藏（不可逆） */
+		return rt_hide_final();
 #ifdef RT_ENABLE_WRITE
 	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
 		return rt_write(&r);
@@ -725,66 +801,47 @@ static int __init rt_init(void)
 	rt_make_name();                 /* 随机名，如 qos1a2b3c */
 
 	/*
-	 * 设备号：**不能用 minor = 0**。
-	 * 2026-11-30 真机实测：RT 系驱动会把自己的 chrdev 区偷偷 unregister
-	 * 来隐身（/proc/devices 看不到），但 /sys/dev/char/446:0 链接还在。
-	 * 内核以为 446 空闲，又把 446:0 分给我们 → device_create 建重复链接
-	 * → -EEXIST → 初始化失败。改成随机非 0 minor 就绕开了。
+	 * 设备号：固定 minor = 77，major 让内核分配。
+	 * 为什么固定 minor：我们故意不建 sysfs 设备（见下），
+	 * /dev 节点要由安装脚本 mknod 出来，脚本必须知道 minor。
+	 * major 可以在 /proc/devices 里按名字抓（hide 之前会一直在）。
 	 */
 	{
-		unsigned int bmin;
 		int tries;
 
 		ret = -1;
-		for (tries = 0; tries < 8; tries++) {
-			get_random_bytes(&bmin, sizeof(bmin));
-			bmin = (bmin % 180) + 20;   /* 20 ~ 199 */
-			ret = alloc_chrdev_region(&g_devno, bmin, 1, g_name);
+		for (tries = 0; tries < 16; tries++) {
+			ret = alloc_chrdev_region(&g_devno, 77, 1, g_name);
 			if (ret == 0)
 				break;
 		}
-		if (ret)   /* 实在不行退回 0 */
-			ret = alloc_chrdev_region(&g_devno, 0, 1, g_name);
 	}
 	if (ret)
 		return ret;
 
-	cdev_init(&g_cdev, &rt_fops);   /* 绑定操作表 */
+	cdev_init(&g_cdev, &rt_fops);
 	g_cdev.owner = THIS_MODULE;
-	ret = cdev_add(&g_cdev, g_devno, 1);  /* 设备号生效 */
+	ret = cdev_add(&g_cdev, g_devno, 1);
 	if (ret)
 		goto err_region;
 
-	g_cls = class_create(THIS_MODULE, g_name);   /* /sys/class/qosXXXX */
-	if (IS_ERR(g_cls)) {
-		ret = PTR_ERR(g_cls);
-		goto err_cdev;
-	}
-
-	g_dev = device_create(g_cls, NULL, g_devno, NULL, g_name); /* /dev/qosXXXX */
-	if (IS_ERR(g_dev)) {
-		ret = PTR_ERR(g_dev);
-		goto err_class;
-	}
-
-#ifdef RT_SELF_HIDE
 	/*
-	 * 自隐藏（抄 rthsgew 的手法）：
-	 *   kobject_del 把自己从 sysfs 树里摘掉，/sys/class 里立刻消失；
-	 *   list_del    把自己从内核模块链表摘掉，/proc/modules 里看不到。
-	 * 代价：摘链之后 rmmod 找不到它，只能重启清掉。
-	 * 所以默认不编译，确认要长期驻留时才开 -DRT_SELF_HIDE。
+	 * ★ 这里故意 **不建 class、不建 device**。
+	 *
+	 * class_create + device_create 会在这些地方留下痕迹：
+	 *   /sys/class/<名字>              ← 扫到就是“来路不明的 class”
+	 *   /sys/devices/virtual/<名字>/   ← 同上
+	 *   /sys/dev/char/<major>:<minor>  ← 同上
+	 *
+	 * 代价：/dev 节点不会被自动创建，要由安装脚本 mknod：
+	 *   mknod /dev/<名字> c <major> 77
+	 * major 从 /proc/devices 里按名字抓。
+	 *
+	 * 另外 /proc/devices 那一行在 hide 之前会一直在；
+	 * 调 0x80B 后模块会 unregister_chrdev_region，那一行也就没了。
 	 */
-	kobject_del(&THIS_MODULE->mkobj.kobj);
-	list_del(&THIS_MODULE->list);
-#endif
-
 	return 0;
 
-err_class:
-	class_destroy(g_cls);
-err_cdev:
-	cdev_del(&g_cdev);
 err_region:
 	unregister_chrdev_region(g_devno, 1);
 	return ret;
@@ -793,8 +850,7 @@ err_region:
 /* 模块卸载时执行：严格按加载的反顺序拆，一步都不能少 */
 static void __exit rt_exit(void)
 {
-	device_destroy(g_cls, g_devno);
-	class_destroy(g_cls);
+	/* 没有 class/device 要拆了，只剩 cdev 和 chrdev 区 */
 	cdev_del(&g_cdev);
 	unregister_chrdev_region(g_devno, 1);
 }
