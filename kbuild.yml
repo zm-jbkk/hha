@@ -1,0 +1,36 @@
+name: kbuild
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: 取出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 执行构建脚本
+        run: bash build.sh
+
+      - name: 上传产物（.ko + 日志）
+        uses: actions/upload-artifact@v4
+        with:
+          name: ko-and-logs
+          path: |
+            *.ko
+            build.log
+            rt_extra.symvers
+          if-no-files-found: error
+
+      - name: 失败也把日志捞出来
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fail-logs
+          path: |
+            build.log
+            *.log
+          if-no-files-found: warn
