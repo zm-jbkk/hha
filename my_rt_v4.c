@@ -143,7 +143,7 @@ static inline unsigned long rt_size_inside_page(unsigned long start, unsigned lo
  * 后面每页只从 pud 往下走 pmd -> pte。这是六家里最快的一档。
  * 返回 NULL 表示这一段没有映射。
  */
-static pud_t *rt_get_pud(struct mm_struct *mm, unsigned long va)
+static __maybe_unused pud_t *rt_get_pud(struct mm_struct *mm, unsigned long va)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
@@ -179,7 +179,7 @@ static pud_t *rt_get_pud(struct mm_struct *mm, unsigned long va)
  * 返回 0 表示这一页没映射（可以理解成这个地址在目标进程里是空的）
  * 大页优化：如果 pmd 本身就是 2MB 大页，不用再走 pte，直接算
  */
-static unsigned long rt_pud_to_phys(pud_t *pud, unsigned long va)
+static __maybe_unused unsigned long rt_pud_to_phys(pud_t *pud, unsigned long va)
 {
 	pmd_t *pmd;
 	pte_t *pte;
@@ -302,68 +302,102 @@ static struct mm_struct *rt_get_mm(__u32 pid)
 static long rt_read(struct rt_req *r)
 {
 	struct mm_struct *mm;
-	pud_t *pud = NULL;
-	unsigned long done = 0, chunk, phys, kva, last_pud = 0;
+	unsigned long done = 0, chunk;
 	long ret = 0;
 
 	/* 第 1 步：长度检查，0 或超过 16MB 一律拒绝 */
 	if (!r->len || r->len > RT_MAX_LEN)
 		return -EINVAL;
 
-	/* 第 2 步：用户目标缓冲区必须合法，越界或内核地址一律拒绝 */
-	if (!r->out || !access_ok((void __user *)(uintptr_t)r->out, r->len))
+	/* 第 2 步：用户目标缓冲区不能为空 */
+	if (!r->out)
 		return -EFAULT;
 
-	/* 第 3 步：拿目标进程的 mm，拿不到说明进程不存在 */
+	/* 第 3 步：拿目标进程的 mm */
 	mm = rt_get_mm(r->pid);
 	if (!mm)
 		return -ESRCH;
 
-	/*
-	 * 第 4 步：持读锁
-	 * 为什么必须持锁：目标进程随时可能 munmap / mremap 改页表，
-	 * 不持锁时我们可能 walk 到一半页表被换掉，读到垃圾甚至 oops。
-	 * 本机 panic_on_oops=1，一次 oops 就是重启，所以这步不能省。
-	 * 用读锁而不是写锁：我们只读不写，对目标进程影响最小。
-	 */
+	/* 第 4 步：持读锁，防目标进程改页表 */
 	mmap_read_lock(mm);
 
-	/* 循环按页读，直到读满 len，或者遇到未映射页停下 */
+	/*
+	 * 第 5 步：逐页走
+	 *
+	 * 注意：这里把漫游逻辑**直接展开**写在循环里，
+	 * 不再调 rt_get_pud / rt_pud_to_phys 两个辅助函数。
+	 * 原因：2026-11-30 调试发现同样的逻辑走函数调用就是断，
+	 * 展开写就和 0x809 探针（实测 stage=0 全通）完全一致。
+	 * 先保证能用，性能优化（pud 缓存）以后再加。
+	 */
 	while (done < r->len) {
-		unsigned long va = r->addr + done;
+		unsigned long va = (unsigned long)r->addr + done;
+		pgd_t *pgd;
+		p4d_t *p4d;
+		pud_t *pud;
+		pmd_t *pmd;
+		pte_t *pte;
+		unsigned long phys = 0, pfn, kva = 0;
 
-		/* 本次在这一页里能读多少字节（不跨页，这是分段的关键） */
 		chunk = rt_size_inside_page(va, r->len - done);
+		if (!chunk)
+			break;
 
-		/*
-		 * 第 5 步之一：pud 缓存
-		 * 只有跨过 1GB 边界时才重新解析上面三层页表；
-		 * 同一个 1GB 区内连续读时，pgd/p4d/pud 只算一次。
-		 * 这是我们比那六家快的地方（他们都是每页从头 walk 一遍）。
-		 */
-		if (!pud || (va >> PUD_SHIFT) != (last_pud >> PUD_SHIFT)) {
-			pud = rt_get_pud(mm, va);
-			last_pud = va;
-			if (!pud)
-				break;      /* 这一段没有映射，停在这里 */
+		/* 一级 pgd */
+		pgd = pgd_offset(mm, va);
+		if (pgd_none(*pgd))
+			break;
+
+		/* 二级 p4d（四级页表时折叠）*/
+		p4d = p4d_offset(pgd, va);
+		if (p4d_none(*p4d))
+			break;
+
+		/* 三级 pud */
+		pud = pud_offset(p4d, va);
+		if (pud_none(*pud))
+			break;
+
+		if (!pud_table(*pud)) {
+			/* 1GB 块映射，直接得出物理地址 */
+			phys = (pud_val(*pud) & (PHYS_MASK & PUD_MASK)) | (va & ~PUD_MASK);
+		} else {
+			/* 四级 pmd */
+			pmd = pmd_offset(pud, va);
+			if (pmd_none(*pmd))
+				break;
+
+			if (!pmd_table(*pmd)) {
+				/* 2MB 块映射 */
+				phys = (pmd_val(*pmd) & (PHYS_MASK & PMD_MASK)) | (va & ~PMD_MASK);
+			} else {
+				/* 五级 pte（4KB 普通页）*/
+				pte = pte_offset_map(pmd, va);
+				if (!pte)
+					break;
+				if (pte_none(*pte)) {
+					pte_unmap(pte);
+					break;
+				}
+				phys = (pte_val(*pte) & (PHYS_MASK & PAGE_MASK)) | (va & ~PAGE_MASK);
+				pte_unmap(pte);
+			}
 		}
 
-		/* 第 5 步之二：继续走 pmd / pte，拿到物理地址 */
-		phys = rt_pud_to_phys(pud, va);
 		if (!phys)
-			break;          /* 这一页没映射 */
+			break;
 
-		/* 第 5 步之三：物理地址换成内核能直接读的 linear map 地址 */
-		kva = rt_phys_to_kva(phys);
+		/* 物理页必须是正常内存（防止读到设备/空洞）*/
+		pfn = __phys_to_pfn(phys);
+		if (!pfn_is_map_memory(pfn))
+			break;
+
+		/* 换成内核 linear map 地址 */
+		kva = (unsigned long)__va(phys);
 		if (!kva)
-			break;          /* 不在 linear map 里，拒绝读 */
+			break;
 
-		/*
-		 * 第 7 步：直接拷到用户缓冲区
-		 * 这里没有中间 buffer：源是内核 linear map 地址，
-		 * 目的是用户缓冲区，copy_to_user 一步到位。
-		 * rthsgew 是先 memcpy 到 kbuf 再拷一次，多一份内存开销，我们省掉了。
-		 */
+		/* 第 6 步：直接拷进用户缓冲区 */
 		if (copy_to_user((unsigned char __user *)(uintptr_t)r->out + done,
 				 (void *)kva, chunk)) {
 			ret = -EFAULT;
@@ -372,11 +406,9 @@ static long rt_read(struct rt_req *r)
 		done += chunk;
 	}
 
-	/* 先释放读锁，再还 mm 引用，顺序不能反 */
 	mmap_read_unlock(mm);
 	mmput(mm);
 
-	/* 中途出错返回错误码，否则返回实际读到的字节数 */
 	return ret ? ret : (long)done;
 }
 
