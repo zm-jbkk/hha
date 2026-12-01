@@ -477,8 +477,25 @@ static long rt_hide_final(void)
 	 *
 	 * 没建 class/device，所以本来就 /sys/class、/sys/dev/char 无痕。
 	 */
+	/*
+	 * ★ 幂等保护（2026-12-01 修）：
+	 *   本函数原来没有状态检查，同一次开机里调两次 0x80B，
+	 *   第二次 list_del_rcu 会删一个已经不在链表里的节点，
+	 *   __list_del_entry_valid 直接 BUG()，panic_on_oops=1 → 整机重启。
+	 *   同理：先 0x80A（已摘链）再 0x80B 也是双删。
+	 */
+	if (g_hide_state == 2)
+		return 0;                    /* 已经彻底隐藏过，直接返回 */
+
 	kobject_del(&THIS_MODULE->mkobj.kobj);
-	list_del_rcu(&THIS_MODULE->list);
+
+	/*
+	 * 只有从没摘过链（state==0）才摘这一次。
+	 * state==1 说明 0x80A 已经摘过了，再摘就是双删 → BUG。
+	 */
+	if (g_hide_state == 0)
+		list_del_rcu(&THIS_MODULE->list);
+
 	unregister_chrdev_region(g_devno, 1);
 	g_hide_state = 2;
 	return 0;
