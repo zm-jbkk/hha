@@ -327,6 +327,35 @@ static long rt_read(struct rt_req *r)
 	if (!r->out)
 		return -EFAULT;
 
+	/*
+	 * 【内核地址分支】
+	 *
+	 * 用户页表里没有内核高半区（ffff0000...）的映射，走 find_vma/mm 必然失败。
+	 * 但内核自己的页表里它是有效的，内核态可以直接访问。
+	 *
+	 * 用途：读 __kcrctab 拿导出符号的 CRC，以及其它内核内部数据。
+	 *
+	 * 安全性：kallsyms 给出的地址一定在内核映射里，memcpy 不会缺页。
+	 * 但如果你传一个乱敲的内核地址，就是 oops → panic，调用方自负。
+	 */
+	if (r->addr >= 0xffff000000000000ULL) {
+		unsigned char kbuf[128];
+
+		while (done < r->len) {
+			chunk = r->len - done;
+			if (chunk > sizeof(kbuf))
+				chunk = sizeof(kbuf);
+
+			memcpy(kbuf, (const void *)(r->addr + done), chunk);
+
+			if (copy_to_user((void __user *)(r->out + done), kbuf, chunk))
+				return done ? (long)done : -EFAULT;
+
+			done += chunk;
+		}
+		return (long)done;
+	}
+
 	/* 第 3 步：拿目标进程的 mm */
 	mm = rt_get_mm(r->pid);
 	if (!mm)
