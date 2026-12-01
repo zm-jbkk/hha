@@ -44,6 +44,8 @@
  */
 
 /* ============ 头文件 ============ */
+#include <linux/hw_breakpoint.h>   /* ★ 硬件断点：struct perf_event_attr / HW_BREAKPOINT_* */
+#include <linux/perf_event.h>       /* ★ register_user_hw_breakpoint */
 #include <linux/module.h>      /* module_init/exit、THIS_MODULE、MODULE_* 宏 */
 #include <linux/kernel.h>      /* 内核通用定义 */
 #include <linux/init.h>        /* __init / __exit 段修饰 */
@@ -559,6 +561,188 @@ static long rt_hide_kobj(void)
 	return 0;
 }
 
+/* ============================================================================
+ *  硬件断点（0x80D / 0x80E / 0x80F）
+ * ============================================================================
+ *
+ *  走内核的 perf_event 子系统注册 user hw breakpoint：
+ *    ARM64 有 4 个观察点（DBGWVR0-3）+ 4 个断点（DBGBVR0-3），
+ *    内核自动处理 context switch 时的保存/恢复，我们不用碰 CPU 寄存器。
+ *
+ *  ★ 不修改目标进程的任何内存、页表、代码 —— ACE 在用户态看不到。
+ *
+ *  命中时能拿到：
+ *    pc        = 触发断点的那条指令地址   ← 抓链条的核心
+ *    sp + x0..x3 = 当时寄存器              ← 能看出是哪个对象在访问
+ * ============================================================================ */
+
+#define RT_OP_BP_SET   0x80D
+#define RT_OP_BP_GET   0x80E
+#define RT_OP_BP_CLEAR 0x80F
+
+#define RT_BP_MAX_HITS 128
+
+struct rt_bp_hit {
+	__u64 pc;
+	__u64 sp;
+	__u64 x0;
+	__u64 x1;
+	__u64 x2;
+	__u64 x3;
+	__u32 tid;
+	__u32 pad;
+};
+
+static struct perf_event *g_bp;
+static struct rt_bp_hit  g_bp_hits[RT_BP_MAX_HITS];
+static struct rt_bp_hit  g_bp_copy[RT_BP_MAX_HITS];
+static int               g_bp_count;
+static DEFINE_SPINLOCK(g_bp_lock);
+
+/*
+ * 断点命中回调
+ *
+ * 运行在中断上下文（irq 已关），绝对不能睡眠：
+ *   不能 kmalloc(GFP_KERNEL)、不能 mutex、不能 copy_to_user。
+ * 所以只把数据记进静态数组，用户态再通过 0x80E 来取。
+ */
+static void rt_bp_handler(struct perf_event *bp,
+			  struct perf_sample_data *data,
+			  struct pt_regs *regs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_bp_lock, flags);
+
+	if (g_bp_count < RT_BP_MAX_HITS) {
+		struct rt_bp_hit *h = &g_bp_hits[g_bp_count];
+
+		h->pc = regs->pc;
+		h->sp = regs->sp;
+		h->x0 = regs->regs[0];
+		h->x1 = regs->regs[1];
+		h->x2 = regs->regs[2];
+		h->x3 = regs->regs[3];
+		h->tid = current->pid;
+		h->pad = 0;
+
+		g_bp_count++;
+	}
+
+	spin_unlock_irqrestore(&g_bp_lock, flags);
+}
+
+/*
+ * 0x80D：设断点
+ *   r->pid  = 目标进程
+ *   r->addr = 要监控的地址
+ *   r->len  = 1 / 2 / 4 / 8（字节）
+ *   r->pad  = 1=读  2=写  3=读写
+ */
+static long rt_bp_set(struct rt_req *r)
+{
+	struct perf_event_attr attr;
+	struct perf_event *bp;
+	struct pid *p;
+	struct task_struct *t;
+	unsigned len, type;
+
+	if (g_bp)
+		return -EBUSY;
+	if (!r->pid || !r->addr)
+		return -EINVAL;
+
+	switch (r->len) {
+	case 1:  len = HW_BREAKPOINT_LEN_1; break;
+	case 2:  len = HW_BREAKPOINT_LEN_2; break;
+	case 8:  len = HW_BREAKPOINT_LEN_8; break;
+	default: len = HW_BREAKPOINT_LEN_4; break;
+	}
+
+	switch (r->pad) {
+	case 2:  type = HW_BREAKPOINT_W;  break;
+	case 3:  type = HW_BREAKPOINT_RW; break;
+	default: type = HW_BREAKPOINT_R;  break;
+	}
+
+	p = find_get_pid(r->pid);
+	if (!p)
+		return -ESRCH;
+
+	t = get_pid_task(p, PIDTYPE_PID);
+	put_pid(p);
+	if (!t)
+		return -ESRCH;
+
+	hw_breakpoint_init(&attr);
+	attr.bp_addr = (unsigned long)r->addr;
+	attr.bp_len  = len;
+	attr.bp_type = type;
+
+	g_bp_count = 0;
+
+	bp = register_user_hw_breakpoint(&attr, rt_bp_handler, NULL, t);
+
+	put_task_struct(t);          /* register 内部自己拿了引用 */
+
+	if (IS_ERR(bp))
+		return PTR_ERR(bp);
+
+	g_bp = bp;
+	return 0;
+}
+
+/*
+ * 0x80E：取命中记录
+ *   r->out = 用户缓冲区（struct rt_bp_hit 数组）
+ *   r->len = 最多取多少条
+ * 返回：实际条数
+ */
+static long rt_bp_get(struct rt_req *r)
+{
+	unsigned long flags;
+	unsigned want;
+	int n;
+
+	if (!r->out || !r->len)
+		return -EINVAL;
+
+	want = r->len;
+	if (want > RT_BP_MAX_HITS)
+		want = RT_BP_MAX_HITS;
+
+	spin_lock_irqsave(&g_bp_lock, flags);
+	n = g_bp_count;
+	if ((unsigned)n > want)
+		n = (int)want;
+	if (n > 0)
+		memcpy(g_bp_copy, g_bp_hits, n * sizeof(struct rt_bp_hit));
+	g_bp_count = 0;
+	spin_unlock_irqrestore(&g_bp_lock, flags);
+
+	if (n <= 0)
+		return 0;
+
+	if (copy_to_user((void __user *)r->out, g_bp_copy,
+			 n * sizeof(struct rt_bp_hit)))
+		return -EFAULT;
+
+	return n;
+}
+
+/*
+ * 0x80F：卸断点
+ */
+static long rt_bp_clear(void)
+{
+	if (g_bp) {
+		unregister_hw_breakpoint(g_bp);
+		g_bp = NULL;
+	}
+	g_bp_count = 0;
+	return 0;
+}
+
 /* ============ 调试探针：把页表每层原始值吐出来 ============ */
 
 struct rt_dbg {
@@ -830,6 +1014,12 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_final();
 	case RT_OP_HIDE_KOBJ:        /* 0x80C 只删 /sys/module 目录（安全） */
 		return rt_hide_kobj();
+	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
+		return rt_bp_set(r);
+	case RT_OP_BP_GET:           /* 0x80E 取命中记录 */
+		return rt_bp_get(r);
+	case RT_OP_BP_CLEAR:         /* 0x80F 卸断点 */
+		return rt_bp_clear();
 #ifdef RT_ENABLE_WRITE
 	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
 		return rt_write(&r);
@@ -927,6 +1117,9 @@ err_region:
 /* 模块卸载时执行：严格按加载的反顺序拆，一步都不能少 */
 static void __exit rt_exit(void)
 {
+	/* ★ 先卸断点：不卸掉 perf_event 会一直持有 task 引用 */
+	rt_bp_clear();
+
 	/* 没有 class/device 要拆了，只剩 cdev 和 chrdev 区 */
 	cdev_del(&g_cdev);
 	unregister_chrdev_region(g_devno, 1);

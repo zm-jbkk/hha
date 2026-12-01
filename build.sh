@@ -92,6 +92,10 @@ cat > /tmp/sym.raw <<'SYMEND'
 0x950c847f __put_task_struct vmlinux EXPORT_SYMBOL
 0x0296695f refcount_warn_saturate vmlinux EXPORT_SYMBOL
 0xea759d7f module_layout vmlinux EXPORT_SYMBOL
+0x48211c81 register_user_hw_breakpoint vmlinux EXPORT_SYMBOL_GPL
+0x09e35f14 unregister_hw_breakpoint vmlinux EXPORT_SYMBOL_GPL
+0x3806822a register_kprobe vmlinux EXPORT_SYMBOL_GPL
+0xd53c67b3 unregister_kprobe vmlinux EXPORT_SYMBOL_GPL
 SYMEND
 
 awk 'NF>=4{ printf "%s\t%s\t%s\t%s\t\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"
