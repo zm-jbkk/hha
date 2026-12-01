@@ -1015,9 +1015,9 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case RT_OP_HIDE_KOBJ:        /* 0x80C 只删 /sys/module 目录（安全） */
 		return rt_hide_kobj();
 	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
-		return rt_bp_set(r);
+		return rt_bp_set(&r);
 	case RT_OP_BP_GET:           /* 0x80E 取命中记录 */
-		return rt_bp_get(r);
+		return rt_bp_get(&r);
 	case RT_OP_BP_CLEAR:         /* 0x80F 卸断点 */
 		return rt_bp_clear();
 #ifdef RT_ENABLE_WRITE
