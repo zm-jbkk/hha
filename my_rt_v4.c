@@ -561,6 +561,18 @@ static long rt_hide_kobj(void)
 	return 0;
 }
 
+/*
+ * ★★★ 临时开关 ★★★
+ *
+ *   1 = 编译硬件断点（需要 symvers 里有正确的 CRC）
+ *   0 = 不编译（只留内核读，用来验证 CRC 算法）
+ *
+ * 先用 0 验出正确的 __ksymtab 项大小，再把 CRC 写对，然后改回 1。
+ */
+#define RT_WITH_HWBP 0
+
+#if RT_WITH_HWBP
+
 /* ============================================================================
  *  硬件断点（0x80D / 0x80E / 0x80F）
  * ============================================================================
@@ -742,6 +754,8 @@ static long rt_bp_clear(void)
 	g_bp_count = 0;
 	return 0;
 }
+
+#endif /* RT_WITH_HWBP */
 
 /* ============ 调试探针：把页表每层原始值吐出来 ============ */
 
@@ -1014,12 +1028,14 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_final();
 	case RT_OP_HIDE_KOBJ:        /* 0x80C 只删 /sys/module 目录（安全） */
 		return rt_hide_kobj();
+#if RT_WITH_HWBP
 	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
 		return rt_bp_set(&r);
 	case RT_OP_BP_GET:           /* 0x80E 取命中记录 */
 		return rt_bp_get(&r);
 	case RT_OP_BP_CLEAR:         /* 0x80F 卸断点 */
 		return rt_bp_clear();
+#endif
 #ifdef RT_ENABLE_WRITE
 	case RT_OP_WRITE:            /* 0x802 写内存（默认不编译） */
 		return rt_write(&r);
@@ -1117,8 +1133,9 @@ err_region:
 /* 模块卸载时执行：严格按加载的反顺序拆，一步都不能少 */
 static void __exit rt_exit(void)
 {
-	/* ★ 先卸断点：不卸掉 perf_event 会一直持有 task 引用 */
-	rt_bp_clear();
+#if RT_WITH_HWBP
+	rt_bp_clear();      /* 不卸掉 perf_event 会一直持有 task 引用 */
+#endif
 
 	/* 没有 class/device 要拆了，只剩 cdev 和 chrdev 区 */
 	cdev_del(&g_cdev);
