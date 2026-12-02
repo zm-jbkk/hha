@@ -569,7 +569,7 @@ static long rt_hide_kobj(void)
  *
  * 先用 0 验出正确的 __ksymtab 项大小，再把 CRC 写对，然后改回 1。
  */
-#define RT_WITH_HWBP 0
+#define RT_WITH_HWBP 1
 
 #if RT_WITH_HWBP
 
