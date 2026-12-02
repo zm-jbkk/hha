@@ -886,8 +886,7 @@ out:
 static long rt_write(struct rt_req *r)
 {
 	struct mm_struct *mm;
-	pud_t *pud = NULL;
-	unsigned long done = 0, chunk, phys, kva, last_pud = 0;
+	unsigned long done = 0, chunk;
 	long ret = 0;
 
 	if (!r->len || r->len > RT_MAX_LEN)
@@ -901,27 +900,73 @@ static long rt_write(struct rt_req *r)
 
 	mmap_read_lock(mm);
 
+	/*
+	 * ★ 2026-12-02 修正：漫游必须和 rt_read 一样内联展开。
+	 *   原来调 rt_get_pud()/rt_pud_to_phys()，实测 0x802 返回 0（写 0 字节），
+	 *   而 rt_read（内联版）同地址能正常读 —— 就是注释里那个坑。
+	 *   逐行照抄 rt_read 的漫游，只把拷贝方向反过来。
+	 */
 	while (done < r->len) {
-		unsigned long va = r->addr + done;
+		unsigned long va = (unsigned long)r->addr + done;
+		pgd_t *pgd;
+		p4d_t *p4d;
+		pud_t *pud;
+		pmd_t *pmd;
+		pte_t *pte;
+		unsigned long phys = 0, pfn, kva = 0;
 
 		chunk = rt_size_inside_page(va, r->len - done);
+		if (!chunk)
+			break;
 
-		if (!pud || (va >> PUD_SHIFT) != (last_pud >> PUD_SHIFT)) {
-			pud = rt_get_pud(mm, va);
-			last_pud = va;
-			if (!pud)
+		pgd = pgd_offset(mm, va);
+		if (pgd_none(*pgd))
+			break;
+
+		p4d = p4d_offset(pgd, va);
+		if (p4d_none(*p4d))
+			break;
+
+		pud = pud_offset(p4d, va);
+		if (pud_none(*pud))
+			break;
+
+		if (!pud_table(*pud)) {
+			/* 1GB 块映射 */
+			phys = (pud_val(*pud) & (PHYS_MASK & PUD_MASK)) | (va & ~PUD_MASK);
+		} else {
+			pmd = pmd_offset(pud, va);
+			if (pmd_none(*pmd))
 				break;
+
+			if (!pmd_table(*pmd)) {
+				/* 2MB 块映射 */
+				phys = (pmd_val(*pmd) & (PHYS_MASK & PMD_MASK)) | (va & ~PMD_MASK);
+			} else {
+				pte = pte_offset_map(pmd, va);
+				if (!pte)
+					break;
+				if (pte_none(*pte)) {
+					pte_unmap(pte);
+					break;
+				}
+				phys = (pte_val(*pte) & (PHYS_MASK & PAGE_MASK)) | (va & ~PAGE_MASK);
+				pte_unmap(pte);
+			}
 		}
 
-		phys = rt_pud_to_phys(pud, va);
 		if (!phys)
 			break;
 
-		kva = rt_phys_to_kva(phys);
+		pfn = __phys_to_pfn(phys);
+		if (!pfn_is_map_memory(pfn))
+			break;
+
+		kva = (unsigned long)__va(phys);
 		if (!kva)
 			break;
 
-		/* 和读唯一的区别：数据方向从用户态搬进内核页 */
+		/* 方向反过来：用户态 → 内核页 */
 		if (copy_from_user((void *)kva,
 				   (unsigned char __user *)(uintptr_t)r->out + done,
 				   chunk)) {
