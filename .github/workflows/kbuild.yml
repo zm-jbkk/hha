@@ -2,35 +2,69 @@ name: kbuild
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'build.sh'
+      - 'kbuild.yml'
+      - 'Makefile'
+      - 'config.gz'
+      - 'rt_extra.symvers'
+      - 'my_rt_v4.c'
+      - 'mymod/**'
+      - '.github/workflows/kbuild.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kbuild-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
+    env:
+      OUT_DIR: out
 
     steps:
       - name: 取出仓库代码
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 执行构建脚本
+        id: build
+        continue-on-error: true
         run: bash build.sh
+        # build.sh 内部 tee 到 build.log，失败也会留下日志
 
-      - name: 上传产物（.ko + 日志）
-        uses: actions/upload-artifact@v4
-        with:
-          name: ko-and-logs
-          path: |
-            *.ko
-            build.log
-            rt_extra.symvers
-          if-no-files-found: error
+      - name: 把产物推回仓库（绕开 artifact 登录墙）
+        if: always()
+        run: |
+          set +e
+          mkdir -p "$OUT_DIR/${{ github.run_id }}"
+          D="$OUT_DIR/${{ github.run_id }}"
+          shopt -s nullglob
+          cp -v *.ko "$D"/ 2>/dev/null
+          [ -f build.log ] && cp -v build.log "$D"/
+          [ -f rt_extra.symvers ] && cp -v rt_extra.symvers "$D"/
+          echo "build_exit=${{ steps.build.outcome }}" > "$D/RESULT.txt"
+          echo "commit=${{ github.sha }}" >> "$D/RESULT.txt"
+          echo "run_id=${{ github.run_id }}" >> "$D/RESULT.txt"
+          ls -lR "$D"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A "$OUT_DIR"
+          git commit -m "artifact: run ${{ github.run_id }} (${{ steps.build.outcome }})" || echo "nothing to commit"
+          for i in 1 2 3; do
+            git push origin HEAD:main && break
+            echo "push retry $i"; git pull --rebase -X ours origin main || true; sleep 3
+          done
 
-      - name: 失败也把日志捞出来
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fail-logs
-          path: |
-            build.log
-            *.log
-          if-no-files-found: warn
+      - name: 构建失败则让 job 失败（日志已保存）
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "构建失败，日志已提交到 out/${{ github.run_id }}/build.log"
+          exit 1

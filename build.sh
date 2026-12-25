@@ -96,6 +96,25 @@ cat > /tmp/sym.raw <<'SYMEND'
 0xc9de24bc unregister_hw_breakpoint vmlinux EXPORT_SYMBOL_GPL
 0x0472cf3b register_kprobe vmlinux EXPORT_SYMBOL_GPL
 0xeb78b1ed unregister_kprobe vmlinux EXPORT_SYMBOL_GPL
+0x79345cb9 register_kretprobe vmlinux EXPORT_SYMBOL_GPL
+0xce598ef2 unregister_kretprobe vmlinux EXPORT_SYMBOL_GPL
+0x3355da1c down_read vmlinux EXPORT_SYMBOL
+0x6b50e951 up_read vmlinux EXPORT_SYMBOL
+0x4829a47e memcpy vmlinux EXPORT_SYMBOL
+0x68f31cbd __list_add_valid vmlinux EXPORT_SYMBOL
+0x56ac7b18 __mmap_lock_do_trace_start_locking vmlinux EXPORT_SYMBOL
+0x5319be0e __mmap_lock_do_trace_acquire_returned vmlinux EXPORT_SYMBOL
+0xb996c292 __mmap_lock_do_trace_released vmlinux EXPORT_SYMBOL
+0xbd628752 __tracepoint_mmap_lock_start_locking vmlinux EXPORT_SYMBOL
+0xbe118c52 __tracepoint_mmap_lock_acquire_returned vmlinux EXPORT_SYMBOL
+0x5efdd68b __tracepoint_mmap_lock_released vmlinux EXPORT_SYMBOL
+0x34db050b _raw_spin_lock_irqsave vmlinux EXPORT_SYMBOL
+0xd35cce70 _raw_spin_unlock_irqrestore vmlinux EXPORT_SYMBOL
+0xcbd4898c fortify_panic vmlinux EXPORT_SYMBOL
+0xf70e4a4d preempt_schedule_notrace vmlinux EXPORT_SYMBOL_GPL
+0x0229f72d strncpy_from_user vmlinux EXPORT_SYMBOL
+0xa916b694 strnlen vmlinux EXPORT_SYMBOL
+0x1e6d26a8 strstr vmlinux EXPORT_SYMBOL
 SYMEND
 
 awk 'NF>=4{ printf "%s\t%s\t%s\t%s\t\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"

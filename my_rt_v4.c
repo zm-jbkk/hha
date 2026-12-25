@@ -75,6 +75,28 @@
 #define RT_OP_HIDE       0x80A  /* ★ 隐藏开关：addr=1 藏 / addr=0 显示（可反复切） */
 #define RT_OP_HIDE_FINAL 0x80B  /* ★ 彻底隐藏：连 /sys/module 一起抹，不可逆 */
 #define RT_OP_HIDE_KOBJ  0x80C  /* ★ 只删 /sys/module 目录（幂等，不碰链表） */
+#define RT_OP_HIDE_PROC  0x810  /* ★★ 按进程隐身：kprobe 四路拦截（addr=1 开 / 0 关） */
+#define RT_OP_HIDE_STAT  0x811  /* ★★ 隐身状态查询：返回 已注册 kprobe 数 | 开关 << 8 */
+
+/*
+ * ★ 2026-12-24 修：宏定义必须提到使用点之前。
+ *   原来 #define RT_WITH_HIDE 1 写在文件 1226 行，而 1077 / 1177 两处
+ *   #if RT_WITH_HIDE 在它前面 → 预处理器当 0 处理 → 0x810 分支和
+ *   rt_hide_install() 全被裁掉，.ko 里搜不到 "KiHan" 字符串。
+ */
+#define RT_WITH_HIDE 1
+
+/*
+ * ★ 2026-12-24 修：前向声明。
+ *   rt_ioctl 在 1079 行调 rt_hide_proc_toggle，rt_init 在 1188 行调
+ *   rt_hide_install，而它们的定义在 1600+ 行。不声明就隐式声明，编不过。
+ */
+#if RT_WITH_HIDE
+static int  rt_hide_install(void);
+static void rt_hide_remove(void);
+static long rt_hide_proc_toggle(unsigned long on);
+static long rt_hide_stat(void);
+#endif
 
 /*
  * 自隐藏默认**关闭**（2026-11-30 决定）。
@@ -1073,6 +1095,12 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_final();
 	case RT_OP_HIDE_KOBJ:        /* 0x80C 只删 /sys/module 目录（安全） */
 		return rt_hide_kobj();
+#if RT_WITH_HIDE
+	case RT_OP_HIDE_PROC:        /* 0x810 按进程隐身开关 */
+		return rt_hide_proc_toggle((unsigned long)r.addr);
+	case RT_OP_HIDE_STAT:        /* 0x811 隐身状态查询 */
+		return rt_hide_stat();
+#endif
 #if RT_WITH_HWBP
 	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
 		return rt_bp_set(&r);
@@ -1168,13 +1196,798 @@ static int __init rt_init(void)
 	 * 另外 /proc/devices 那一行在 hide 之前会一直在；
 	 * 调 0x80B 后模块会 unregister_chrdev_region，那一行也就没了。
 	 */
-	return 0;
+
+#if RT_WITH_HIDE
+	/*
+	 * ★ 注册按进程隐身层。
+	 *
+	 * 默认只「装钩子不开闸」：g_hide_on 初始为 false，
+	 * 任何进程都不受影响（包括我们自己）。需要时用户态发 0x810 打开。
+	 *
+	 * 为什么不默认开：开着的话加载完立刻生效，但调试阶段
+	 * 想用 shell 看 /dev 节点就成了自己坑自己。
+	 */
+	{
+		int nkp = rt_hide_install();
+
+		/* 一个都没装上也不报错：可能是符号被 static 了，
+		 * 读内存的主体功能照样能用。 */
+		(void)nkp;
+	}
+#endif
+
+	return 0;   /* ★ 成功路径：直接返回，不能掉进 err_region 把设备区注销 */
 
 err_region:
 	unregister_chrdev_region(g_devno, 1);
 	return ret;
 }
 
+/* ============================================================================
+ *  ★ 按进程隐身层（kprobe 版）
+ * ============================================================================
+ *
+ *  目标：让「指定的游戏进程」在它自己的 syscall 视角里看不到我们的痕迹，
+ *        而系统其它进程、shell、我们自己完全不受影响。
+ *
+ *  拦什么：
+ *    ① 文件可见性：su / ksud / qos 节点 / data-adb 下的驱动与工具
+ *    ② 目录遍历  ：getdents 结果里过滤掉上述名字
+ *    ③ 模块可见性：/proc/modules、/proc/devices、/proc/kallsyms、/sys/module
+ *    ④ 执行链    ：execve 指向上述路径时直接 ENOENT
+ *
+ *  怎么判「是不是目标进程」：读 current->comm，前缀命中 g_hide_comm 才动手。
+ *    为什么用 comm 不用 pid：pid 每次重启都变，comm 是进程名，稳定。
+ *
+ *  返回值语义：命中 → 改写返回值为 -ENOENT。
+ *    用 -ENOENT 而不是 -EACCES：反作弊看到「权限不足」会怀疑，
+ *    看到「不存在」只会以为真没有。
+ *
+ *  ★ 为什么不用 inline hook / sys_call_table 改写：
+ *    CFI / SCS / PAC 会炸，且 panic_on_oops=1 直接重启。
+ *    kprobe 是官方支持的观测点，走断点，天然安全。
+ * ============================================================================ */
+
+#if RT_WITH_HIDE
+#include <linux/kprobes.h>
+#include <linux/namei.h>
+#include <linux/dcache.h>
+
+/*
+ * 要隐身的目标进程 comm。改这里就能换游戏。
+ *
+ * ★ 2026-12-24 修：TASK_COMM_LEN = 16，含结尾 0 只能存 15 个字符。
+ *   "com.tencent.KiHan" 有 17 个字符，内核里实际存的是 "m.tencent.KiHan"
+ *   （实测 /proc/23241/comm 就是它）。原码写全名靠 strstr 碰巧能命中，
+ *   但换个游戏就漏。这里改成短后缀 "KiHan"，一定能命中。
+ */
+static const char *g_hide_comm[] = {
+	"tencent.KiH",            /* 火影：主进程 m.tencent.KiHan / 子进程 com.tencent.KiH */
+	"tencent.tmg",            /* 三角洲：com.tencent.tmgp.dfm → 截断后 com.tencent.tmg */
+	NULL
+};
+
+/*
+ * ★ 2026-12-24 加：路径片段表（对完整路径做 strstr）
+ *   火影 tersafe 会去 stat/open 这些名字，命中即返 ENOENT。
+ */
+static const char *g_hide_words[] = {
+	"/su",                    /* root 二进制 */
+	"ksud",                   /* KernelSU 守护 */
+	"kernelsu",
+	"magisk",                 /* Magisk */
+	"shamiko",
+	"susfs",
+	"zygisk",
+	"lsposed",
+	"xposed",
+	"riru",
+	"substrate",
+	"frida",                  /* Frida */
+	"gum-js",
+	"/qos",                   /* 我们驱动的设备节点 */
+	"my_rt_v4",               /* 驱动模块名 */
+	"/data/adb",              /* 工具箱所在 */
+	"/data/local/tmp/rt",     /* rtread / rtscan / rtunlink 等 */
+	"/data/local/tmp/my_rt",  /* ko 本体 */
+	"xxtool",                 /* 工具箱目录 */
+	"/sbin/su",
+	"busybox",
+	NULL
+};
+
+/*
+ * ★ 2026-12-24 加：目录项基名表（getdents64 过滤用）
+ *   getdents 里只有 basename（如 qosef9353 / my_rt_v4），带斜杠的词永远匹配不到，
+ *   所以单独一份基名表。"su" 用精确比较，其余用 strstr。
+ */
+static const char *g_hide_names[] = {
+	"qos",                    /* qosef9353 */
+	"my_rt_v4",
+	"xxtool",
+	"magisk",
+	"kernelsu",
+	"ksu",
+	"frida",
+	"gum-js",
+	"zygisk",
+	"lsposed",
+	"xposed",
+	"riru",
+	"substrate",
+	"rtread",
+	"rtwrite",
+	"rtscan",
+	"rtdbg",
+	"rt_client2",
+	"rthide",
+	"rtone",
+	"rtkobj",
+	"rtbp",
+	"librtgg",
+	"libKernelGg",
+	NULL
+};
+
+/*
+ * ★ 2026-12-24 改：默认就开。
+ *   原来 g_hide_on 初始 false，insmod 后什么都不藏，必须再发 0x810 才生效；
+ *   火影 tersafe 是在游戏启动阶段就扫的，等不到手发。
+ *   现在加载即生效（只对 comm 命中的目标进程生效，shell/系统不受影响）。
+ */
+static bool g_hide_on = true;
+
+/*
+ * ★ 2026-12-24 修：per-CPU
+ *
+ *   kprobe 的 pre/post handler 跑在硬中断上下文，可能被任何 CPU 同时进入。
+ *   原来 g_path_buf / g_pre_hit 是普通全局变量 → A 进程在 CPU0 刚置 true，
+ *   CPU1 上的 B 进程 post 就会把 B 的返回值改成 -ENOENT（串值）。
+ *   per-CPU 后每个 CPU 一份，pre→post 同 CPU 完成，不会串。
+ */
+static DEFINE_PER_CPU(char[256], rt_pcpu_buf);
+static DEFINE_PER_CPU(bool, rt_pcpu_hit);
+
+/*
+ * ★ 2026-12-24 加：保存 __arm64_sys_* 的内层 pt_regs 指针。
+ *   ARM64 里 x0 既是第一个参数又是返回值寄存器，post 阶段已经被返回值盖掉了，
+ *   必须在 pre 阶段先存下来。
+ */
+static DEFINE_PER_CPU(struct pt_regs *, rt_pcpu_inner);
+
+/*
+ * getdents64 过滤用的全局缓冲（16KB）。
+ * 不用 per-CPU：per-CPU 16KB × 8 核 = 128KB，内核 percpu 分配器拒给，
+ * insmod 直接报 "Could not allocate 16656 bytes percpu data"。
+ * 用自旋锁保并发，kprobe 上下文本来就关了抢占。
+ */
+static u8 rt_dents_buf[16384];
+static DEFINE_SPINLOCK(rt_dents_lock);
+
+#define RT_BUF()  ((char *)this_cpu_ptr(rt_pcpu_buf))
+#define RT_HIT_SET(v)  do { this_cpu_write(rt_pcpu_hit, (v)); } while (0)
+#define RT_HIT_GET()   this_cpu_read(rt_pcpu_hit)
+
+/*
+ * 当前进程是不是要被隐身的那个
+ *
+ * ★ 2026-12-24 加：还要看线程组头（group_leader）的 comm。
+ *   火影 tersafe 的工作线程叫 grobot-io / TssThread 这类，comm 不是游戏包名；
+ *   但同一个线程组的 group_leader->comm 永远是主进程名。
+ *   只看 current->comm 会漏掉 99% 的检测线程。
+ */
+static __always_inline bool rt_comm_match(const char *c)
+{
+	int i;
+
+	if (!c || !c[0])
+		return false;
+
+	for (i = 0; g_hide_comm[i]; i++) {
+		if (strstr(c, g_hide_comm[i]))
+			return true;
+	}
+	return false;
+}
+
+static __always_inline bool rt_is_target(void)
+{
+	if (rt_comm_match(current->comm))
+		return true;
+
+	/* 线程组头：同一进程的所有线程都看它 */
+	if (current->group_leader && current->group_leader != current &&
+	    rt_comm_match(current->group_leader->comm))
+		return true;
+
+	return false;
+}
+
+/* 路径里有没有我们要藏的东西 */
+static __always_inline bool rt_path_hidden(const char *p)
+{
+	int i;
+
+	if (!p)
+		return false;
+
+	for (i = 0; g_hide_words[i]; i++) {
+		if (strstr(p, g_hide_words[i]))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * ★ 2026-12-24 加：目录项基名过滤
+ *   getdents64 返回的是裸名字（qosef9353、my_rt_v4、su、xxtool…），
+ *   带斜杠的 g_hide_words 永远匹配不到。
+ *   "su" 用精确比较（否则 status / suspend 这类会被误杀），其余用 strstr。
+ */
+static __always_inline bool rt_name_hidden(const char *n)
+{
+	int i;
+
+	if (!n || !n[0])
+		return false;
+
+	if (strcmp(n, "su") == 0 || strcmp(n, "ksud") == 0 ||
+	    strcmp(n, "busybox") == 0)
+		return true;
+
+	for (i = 0; g_hide_names[i]; i++) {
+		if (strstr(n, g_hide_names[i]))
+			return true;
+	}
+	return false;
+}
+
+/* 从用户态或内核态指针安全取字符串 */
+static int rt_safe_path(const char __user *upath, char *out, int cap)
+{
+	int n;
+
+	if (!upath)
+		return -1;
+
+	n = strncpy_from_user(out, upath, cap - 1);
+	if (n < 0) {
+		n = (int)strnlen(upath, cap - 1);
+		if (n <= 0 || n >= cap - 1)
+			return -1;
+		memcpy(out, upath, n);
+	}
+	out[n] = 0;
+	return 0;
+}
+
+/*
+ * ★ 2026-12-24 修：所有 pre_handler 统一先判 g_pre_hit，避免跨CPU串值。
+ *   post_handler 只能在 pre 置位后改写返回值，否则会把别处的返回值也改掉。
+ */
+
+/*
+ * do_faccessat: int err = do_faccessat(int dfd, const char __user *filename, int mode)
+ *   x0=dfd  x1=filename(用户态字符串指针)
+ * vfs_statx: int vfs_statx(int dfd, const char __user *filename, int flags, struct kstat *stat, int type)
+ *   x0=dfd  x1=filename(用户态字符串指针)
+ * vfs_readlink: int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+ *   x0=dentry ★不是字符串，必须从 dentry 取名字
+ * do_filp_open: struct file *do_filp_open(int dfd, struct filename *pathname, const struct open_flags *op)
+ *   x0=dfd  x1=struct filename*  ★不是裸字符串
+ * do_execveat_common: int do_execveat_common(int fd, struct filename *filename, ...)
+ *   x0=fd   x1=struct filename*  ★不是裸字符串 —— 原码取 regs[0] 是错的
+ */
+
+/* 从 struct filename* 里取真实路径字符串 */
+static int rt_name_from_filename(unsigned long p, char *out, int cap)
+{
+	struct filename *fn = (struct filename *)p;
+	const char *s;
+	int n;
+
+	if (!fn)
+		return -1;
+
+	s = fn->name;
+	if (!s)
+		return -1;
+
+	/* fn->name 可能是内核堆地址（已经在内核里），直接安全拷贝 */
+	if ((unsigned long)s >= TASK_SIZE_MAX) {
+		n = (int)strnlen(s, cap - 1);
+		if (n <= 0)
+			return -1;
+		memcpy(out, s, n);
+		out[n] = 0;
+		return 0;
+	}
+	return rt_safe_path((const char __user *)s, out, cap);
+}
+
+/*
+ * ★ 2026-12-24 加：统一取路径参数。
+ *
+ *   同一个符号在不同 6.1 小版本里参数类型可能不同：
+ *     vfs_statx(int dfd, const char __user *filename, ...)      → 用户指针
+ *     vfs_statx(int dfd, struct filename *filename, ...)        → 内核指针
+ *   do_faccessat 同理。
+ *
+ *   用地址区分：>= 0xffff000000000000 是内核直接映射（struct filename*），
+ *   否则当用户字符串读。这样两种签名都能对。
+ */
+static int rt_path_arg(unsigned long arg, char *out, int cap)
+{
+	if (!arg)
+		return -1;
+
+	if (arg >= 0xffff000000000000UL)
+		return rt_name_from_filename(arg, out, cap);
+
+	return rt_safe_path((const char __user *)arg, out, cap);
+}
+
+/* 从 struct dentry* 里取名字 */
+static int rt_name_from_dentry(unsigned long p, char *out, int cap)
+{
+	struct dentry *d = (struct dentry *)p;
+	const char *s;
+	int n;
+
+	if (!d)
+		return -1;
+
+	s = d->d_name.name;
+	if (!s)
+		return -1;
+
+	n = (int)strnlen(s, cap - 1);
+	if (n <= 0)
+		return -1;
+	memcpy(out, s, n);
+	out[n] = 0;
+	return 0;
+}
+
+/* ============================================================================
+ *  getdents64 目录过滤
+ * ============================================================================
+ *
+ *  为什么必须做：只拦 open 不够。反作弊常先 ls 目录看项数，名字还在就等于报信。
+ *  怎么拦：post 阶段缓冲区已填好 linux_dirent64 链表，遍历一遍，
+ *          命中名的项把宽度并给上一项。不移动内存、不改长度，最稳。
+ * ============================================================================ */
+struct rt_dirent64 {
+	u64   d_ino;
+	s64   d_off;
+	u16   d_reclen;
+	u8    d_type;
+	char  d_name[];
+};
+
+/*
+ * __arm64_sys_getdents64(const struct pt_regs *regs)
+ *
+ * ★★ 2026-12-24 重大修正：
+ *   __arm64_sys_* 是 syscall wrapper，它的第一个参数（x0）是一个
+ *   **指向 pt_regs 的指针**，不是真正的 fd！
+ *
+ *   真参数要从那个内层 pt_regs 里取：
+ *       inner->regs[0] = fd
+ *       inner->regs[1] = struct linux_dirent64 __user *
+ *       inner->regs[2] = count
+ *   返回值写到外层 regs->regs[0]。
+ *
+ *   原码把外层 regs->regs[1] 当 dirent 缓冲区 → 那是垃圾值，
+ *   copy_from_user 全失败，目录过滤从来没生效过。
+ */
+static int rt_pre_getdents(struct kprobe *p, struct pt_regs *regs)
+{
+	RT_HIT_SET(false);
+
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+
+	/* ★ x0 此时还是内层 pt_regs*，先存下来（post 阶段会被返回值盖掉） */
+	this_cpu_write(rt_pcpu_inner, (struct pt_regs *)regs->regs[0]);
+
+	RT_HIT_SET(true);
+	return 0;
+}
+
+static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+	long ret = (long)regs->regs[0];
+	struct pt_regs *inner;
+	struct rt_dirent64 __user *ubuf;
+	struct rt_dirent64 *cur, *prev;
+	/*
+	 * ★ 2026-12-25 修：per-CPU 16KB 太大，insmod 时报
+	 *   "Could not allocate 16656 bytes percpu data" → 加载失败（Out of memory）。
+	 *   改成全局静态缓冲 + spinlock。kprobe 上下文已关抢占，spin_lock 安全。
+	 */
+	u8 *tmp;
+	long off = 0;
+
+	if (!RT_HIT_GET() || !g_hide_on || !rt_is_target())
+		return;
+	RT_HIT_SET(false);
+
+	spin_lock(&rt_dents_lock);
+	tmp = rt_dents_buf;
+
+	if (ret <= 0 || ret > (long)sizeof(rt_dents_buf)) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+
+	/* ★ 内层 pt_regs 是 pre 阶段存下来的（post 阶段 regs[0] 已经是返回值了） */
+	inner = this_cpu_read(rt_pcpu_inner);
+	if (!inner) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+
+	ubuf = (struct rt_dirent64 __user *)inner->regs[1];
+	if (!ubuf) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+
+	if (copy_from_user(tmp, ubuf, ret)) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+
+	cur = (struct rt_dirent64 *)tmp;
+	prev = NULL;
+
+	while (off < ret) {
+		u16 reclen = cur->d_reclen;
+
+		if (reclen == 0 || off + reclen > ret)
+			break;
+
+		if (rt_name_hidden(cur->d_name)) {
+			/*
+			 * 命中：把这一项并进上一项的 d_reclen（用户态遍历时直接跳过）。
+			 * 第一项没有 prev 时，把它改名为 "." 之外的空名，
+			 * 用户态读目录会跳过空名项。
+			 */
+			if (prev) {
+				prev->d_reclen += reclen;
+			} else {
+				if (reclen > (u16)offsetof(struct rt_dirent64, d_name))
+					cur->d_name[0] = 0;
+			}
+		} else {
+			prev = cur;
+		}
+
+		off += reclen;
+		cur = (struct rt_dirent64 *)(tmp + off);
+	}
+
+	/* ★ 2026-12-24 修：copy_to_user 带 warn_unused_result，不判返回值 -Werror 报错 */
+	if (copy_to_user(ubuf, tmp, ret)) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+
+	spin_unlock(&rt_dents_lock);
+}
+
+/* ============================================================================
+ *  ★★★ 2026-12-25 重大修正：kprobe post_handler 改 regs[0] 在 arm64 上无效 ★★★
+ * ============================================================================
+ *
+ *  实测：kprobe 注册 7/7、开关开了，但模拟火影进程去 stat("/proc/modules")
+ *  仍然看得见——隐藏完全没生效。
+ *
+ *  原因（arm64 架构特性）：
+ *    kprobe 的流程是：断点 → pre_handler → 单步执行原指令 → post_handler。
+ *    而单步执行前，kprobe 会把原寄存器值从 kprobe 自己的 saved regs 里
+ *    恢复回去；post_handler 里改 regs->regs[0]，会被后面的恢复流程覆盖。
+ *    x86 上这个技巧有效，arm64 上不行。
+ *
+ *  正确做法：**kretprobe**（返回探针）
+ *    kretprobe 在函数真正返回时、回到调用者之前执行 handler，
+ *    此时 regs->regs[0] 就是返回值，直接改它就能改变返回值，
+ *    不会再被覆盖。
+ *
+ *  所以：路径类拦截全部改成 kretprobe，handler 返回时改 x0。
+ *  而 getdents 要改的是**缓冲区内容**（不是返回值），
+ *  继续用 kprobe + post_handler（那个改动是真的生效的，因为改的是内存）。
+ * ============================================================================ */
+
+/*
+ * kretprobe 通用 handler：命中就改返回值为 -ENOENT
+ *   kretprobe 的 handler 签名：int (*handler)(struct kretprobe_instance *, struct pt_regs *)
+ *   这里的 regs 就是被探测函数刚返回时的寄存器，regs->regs[0] = 返回值
+ */
+/*
+ * kretprobe 的实例私有数据（跨 CPU 安全）
+ * ★ 2026-12-25 修：定义必须提到 rt_kret_hidden 之前，否则 incomplete type。
+ */
+struct rt_kret_data { int hit; };
+
+/*
+ * kretprobe 的 handler（函数返回瞬间）
+ *   此时 regs->regs[0] 就是返回值，改它真的生效。
+ */
+static int rt_kret_hidden(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+
+	if (d && d->hit)
+		regs->regs[0] = (unsigned long)-ENOENT;
+
+	return 0;
+}
+
+/* ---------- kretprobe 表（路径类拦截，返回时改 x0 才真正生效） ---------- */
+
+/*
+ * 每个 kretprobe 一个专用 entry handler：
+ *   入口时取参数、判定是否命中，结果写进 ri->data（跨 CPU 安全）
+ *   返回时 rt_kret_hidden 读 ri->data，命中就把 x0 改成 -ENOENT
+ */
+static int rt_ent_filp_open(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+	buf = RT_BUF();
+	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
+		if (strstr(buf, "/proc/modules")  ||
+		    strstr(buf, "/sys/module")    ||
+		    strstr(buf, "/proc/kallsyms") ||
+		    strstr(buf, "/proc/devices")  ||
+		    rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+static int rt_ent_path(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+	buf = RT_BUF();
+	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
+		if (rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+static int rt_ent_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+	buf = RT_BUF();
+	if (rt_name_from_dentry(regs->regs[0], buf, 256) == 0) {
+		if (rt_name_hidden(buf) || rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+	buf = RT_BUF();
+	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
+		if (rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+/*
+ * ★ 2026-12-25 加：filename_lookup 是 stat / access / open / readlink / execve
+ *   的公共入口（vfs_statx、do_faccessat 内部都调它）。
+ *   签名：int filename_lookup(int dfd, struct filename *name, unsigned flags,
+ *                             struct path *path, struct path *root)
+ *   x1 = struct filename*  → 内核指针，kprobe 上下文里能直接读
+ *   （vfs_statx / do_faccessat 的 x1 是用户态 char*，在 kprobe 里
+ *    strncpy_from_user 会缺页失败，所以之前 stat/access 拦不住）
+ */
+static int rt_ent_flookup(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+
+	buf = RT_BUF();
+	if (rt_name_from_filename(regs->regs[1], buf, 256) == 0) {
+		if (strstr(buf, "/proc/modules")  ||
+		    strstr(buf, "/sys/module")    ||
+		    strstr(buf, "/proc/kallsyms") ||
+		    strstr(buf, "/proc/devices")  ||
+		    rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
+	char *buf;
+	struct pt_regs *in;
+	d->hit = 0;
+	if (!g_hide_on || !rt_is_target())
+		return 0;
+	buf = RT_BUF();
+	in = (struct pt_regs *)regs->regs[0];
+	if (in && rt_safe_path((const char __user *)in->regs[0], buf, 256) == 0) {
+		if (strcmp(buf, "/") == 0 ||
+		    strstr(buf, "/data/adb") ||
+		    strstr(buf, "magisk") ||
+		    rt_path_hidden(buf))
+			d->hit = 1;
+	}
+	return 0;
+}
+
+/* kretprobe 实例 */
+static struct kretprobe g_kr_filp_open = {
+	.kp.symbol_name = "do_filp_open",
+	.entry_handler  = rt_ent_filp_open,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_faccessat = {
+	.kp.symbol_name = "do_faccessat",
+	.entry_handler  = rt_ent_path,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_statx = {
+	.kp.symbol_name = "vfs_statx",
+	.entry_handler  = rt_ent_path,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_readlink = {
+	.kp.symbol_name = "vfs_readlink",
+	.entry_handler  = rt_ent_readlink,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_execve = {
+	.kp.symbol_name = "do_execveat_common",
+	.entry_handler  = rt_ent_execve,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_statfs = {
+	.kp.symbol_name = "__arm64_sys_statfs",
+	.entry_handler  = rt_ent_statfs,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe g_kr_flookup = {
+	.kp.symbol_name = "filename_lookup",
+	.entry_handler  = rt_ent_flookup,
+	.handler        = rt_kret_hidden,
+	.data_size      = sizeof(struct rt_kret_data),
+	.maxactive      = 64,
+};
+
+static struct kretprobe *g_kr_list[] = {
+	&g_kr_filp_open,
+	&g_kr_faccessat,
+	&g_kr_statx,
+	&g_kr_readlink,
+	&g_kr_execve,
+	&g_kr_statfs,
+	&g_kr_flookup,
+};
+
+#define RT_KR_NUM  (int)(sizeof(g_kr_list) / sizeof(g_kr_list[0]))
+
+/* getdents 继续用 kprobe（要改的是缓冲区内容，不是返回值） */
+static struct kprobe g_kp_getdents = {
+	.symbol_name = "__arm64_sys_getdents64",
+	.pre_handler = rt_pre_getdents,
+	.post_handler = rt_post_getdents,
+};
+
+static int g_kr_ok;
+static int g_kr_reg[RT_KR_NUM];
+static int g_kp_ok;
+static int g_kp_reg;
+
+static int rt_hide_install(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < RT_KR_NUM; i++) {
+		g_kr_reg[i] = 0;
+		if (register_kretprobe(g_kr_list[i]) == 0) {
+			g_kr_reg[i] = 1;
+			n++;
+		}
+	}
+
+	g_kp_reg = 0;
+	if (register_kprobe(&g_kp_getdents) == 0) {
+		g_kp_reg = 1;
+		n++;
+	}
+
+	g_kr_ok = n;
+	g_kp_ok = n;
+	return n;
+}
+
+static void rt_hide_remove(void)
+{
+	int i;
+
+	for (i = 0; i < RT_KR_NUM; i++) {
+		if (g_kr_reg[i]) {
+			unregister_kretprobe(g_kr_list[i]);
+			g_kr_reg[i] = 0;
+		}
+	}
+	if (g_kp_reg) {
+		unregister_kprobe(&g_kp_getdents);
+		g_kp_reg = 0;
+	}
+	g_kr_ok = 0;
+	g_kp_ok = 0;
+}
+
+/* 0x810 隐身总开关：addr=1 开 / addr=0 关 */
+static long rt_hide_proc_toggle(unsigned long on)
+{
+	g_hide_on = (on != 0);
+	return 0;
+}
+
+/*
+ * 0x811 隐身状态查询
+ *   返回值 = (g_kp_ok & 0xff) | (g_hide_on ? 0x100 : 0)
+ */
+static long rt_hide_stat(void)
+{
+	return (long)((g_kp_ok & 0xff) | (g_hide_on ? 0x100 : 0));
+}
+
+#endif /* RT_WITH_HIDE */
 /* 模块卸载时执行：严格按加载的反顺序拆，一步都不能少 */
 static void __exit rt_exit(void)
 {
@@ -1183,6 +1996,10 @@ static void __exit rt_exit(void)
 #endif
 
 	/* 没有 class/device 要拆了，只剩 cdev 和 chrdev 区 */
+
+#if RT_WITH_HIDE
+	rt_hide_remove();   /* 先拆 kprobe，否则卸模块时断点悬空 */
+#endif
 	cdev_del(&g_cdev);
 	unregister_chrdev_region(g_devno, 1);
 }
