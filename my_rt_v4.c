@@ -98,7 +98,6 @@ static int  rt_hide_install(void);
 static void rt_hide_remove(void);
 static long rt_hide_proc_toggle(unsigned long on);
 static long rt_hide_stat(void);
-static long rt_hide_cnt(struct rt_req *r);
 #endif
 
 /*
@@ -125,6 +124,10 @@ struct rt_req {
 	__u64 out;   /* 用户态缓冲区指针（★ 必须排在 len 前面，实测协议如此） */
 	__u64 len;   /* 要读/写的长度 */
 };
+
+#if RT_WITH_HIDE
+static long rt_hide_cnt(struct rt_req *r);
+#endif
 
 /* 0x803 查询返回的结构 */
 struct rt_info {
