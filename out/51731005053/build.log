@@ -1,0 +1,19 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+/home/runner/work/hha/hha/my_rt_v4.c:101:32: error: declaration of 'struct rt_req' will not be visible outside of this function [-Werror,-Wvisibility]
+  101 | static long rt_hide_cnt(struct rt_req *r);
+      |                                ^
+/home/runner/work/hha/hha/my_rt_v4.c:1107:22: error: incompatible pointer types passing 'struct rt_req *' to parameter of type 'struct rt_req *' [-Werror,-Wincompatible-pointer-types]
+ 1107 |                 return rt_hide_cnt(&r);
+      |                                    ^~
+/home/runner/work/hha/hha/my_rt_v4.c:101:40: note: passing argument to parameter 'r' here
+  101 | static long rt_hide_cnt(struct rt_req *r);
+      |                                        ^
+/home/runner/work/hha/hha/my_rt_v4.c:2001:13: error: conflicting types for 'rt_hide_cnt'
+ 2001 | static long rt_hide_cnt(struct rt_req *r)
+      |             ^
+/home/runner/work/hha/hha/my_rt_v4.c:101:13: note: previous declaration is here
+  101 | static long rt_hide_cnt(struct rt_req *r);
+      |             ^
+3 errors generated.
+make[1]: *** [scripts/Makefile.build:250: /home/runner/work/hha/hha/my_rt_v4.o] Error 1
+make: *** [Makefile:2084: /home/runner/work/hha/hha] Error 2
