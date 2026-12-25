@@ -77,6 +77,7 @@
 #define RT_OP_HIDE_KOBJ  0x80C  /* ★ 只删 /sys/module 目录（幂等，不碰链表） */
 #define RT_OP_HIDE_PROC  0x810  /* ★★ 按进程隐身：kprobe 四路拦截（addr=1 开 / 0 关） */
 #define RT_OP_HIDE_STAT  0x811  /* ★★ 隐身状态查询：返回 已注册 kprobe 数 | 开关 << 8 */
+#define RT_OP_HIDE_CNT   0x812  /* ★★ 探针计数查询：16 个 u64 */
 
 /*
  * ★ 2026-12-24 修：宏定义必须提到使用点之前。
@@ -92,10 +93,12 @@
  *   rt_hide_install，而它们的定义在 1600+ 行。不声明就隐式声明，编不过。
  */
 #if RT_WITH_HIDE
+static unsigned long g_pcnt[16];   /* 探针命中计数 */
 static int  rt_hide_install(void);
 static void rt_hide_remove(void);
 static long rt_hide_proc_toggle(unsigned long on);
 static long rt_hide_stat(void);
+static long rt_hide_cnt(struct rt_req *r);
 #endif
 
 /*
@@ -1100,6 +1103,8 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_proc_toggle((unsigned long)r.addr);
 	case RT_OP_HIDE_STAT:        /* 0x811 隐身状态查询 */
 		return rt_hide_stat();
+	case RT_OP_HIDE_CNT:         /* 0x812 探针计数查询 */
+		return rt_hide_cnt(&r);
 #endif
 #if RT_WITH_HWBP
 	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
@@ -1583,6 +1588,7 @@ struct rt_dirent64 {
  */
 static int rt_pre_getdents(struct kprobe *p, struct pt_regs *regs)
 {
+	__sync_fetch_and_add(&g_pcnt[6], 1);
 	RT_HIT_SET(false);
 
 	if (!g_hide_on || !rt_is_target())
@@ -1739,6 +1745,7 @@ static int rt_ent_filp_open(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
+	__sync_fetch_and_add(&g_pcnt[0], 1);
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
 		return 0;
@@ -1758,6 +1765,7 @@ static int rt_ent_path(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
+	__sync_fetch_and_add(&g_pcnt[1], 1);
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
 		return 0;
@@ -1773,6 +1781,7 @@ static int rt_ent_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
+	__sync_fetch_and_add(&g_pcnt[2], 1);
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
 		return 0;
@@ -1788,6 +1797,7 @@ static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
+	__sync_fetch_and_add(&g_pcnt[3], 1);
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
 		return 0;
@@ -1812,6 +1822,7 @@ static int rt_ent_flookup(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
+	__sync_fetch_and_add(&g_pcnt[5], 1);
 
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
@@ -1834,6 +1845,7 @@ static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	struct pt_regs *in;
+	__sync_fetch_and_add(&g_pcnt[4], 1);
 	d->hit = 0;
 	if (!g_hide_on || !rt_is_target())
 		return 0;
@@ -1982,6 +1994,19 @@ static long rt_hide_proc_toggle(unsigned long on)
  * 0x811 隐身状态查询
  *   返回值 = (g_kp_ok & 0xff) | (g_hide_on ? 0x100 : 0)
  */
+/*
+ * 0x812 探针计数查询：把 g_pcnt[16] 拷到用户缓冲区
+ *   r.out = 用户缓冲区（128 字节）
+ */
+static long rt_hide_cnt(struct rt_req *r)
+{
+	if (!r->out || r->len < sizeof(g_pcnt))
+		return -EINVAL;
+	if (copy_to_user((void __user *)r->out, g_pcnt, sizeof(g_pcnt)))
+		return -EFAULT;
+	return 0;
+}
+
 static long rt_hide_stat(void)
 {
 	return (long)((g_kp_ok & 0xff) | (g_hide_on ? 0x100 : 0));
