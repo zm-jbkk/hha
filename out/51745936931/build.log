@@ -1,0 +1,11 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+  MODPOST /home/runner/work/hha/hha/Module.symvers
+WARNING: Module.symvers is missing.
+         Modules may not have dependencies or modversions.
+         You may get many unresolved symbol warnings.
+WARNING: modpost: "_raw_spin_lock" [/home/runner/work/hha/hha/my_rt_v4.ko] undefined!
+WARNING: modpost: "_raw_spin_unlock" [/home/runner/work/hha/hha/my_rt_v4.ko] undefined!
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.mod.o
+  LD [M]  /home/runner/work/hha/hha/my_rt_v4.ko
+  BTF [M] /home/runner/work/hha/hha/my_rt_v4.ko
+Skipping BTF generation for /home/runner/work/hha/hha/my_rt_v4.ko due to unavailability of vmlinux
