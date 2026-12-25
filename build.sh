@@ -115,6 +115,8 @@ cat > /tmp/sym.raw <<'SYMEND'
 0x0229f72d strncpy_from_user vmlinux EXPORT_SYMBOL
 0xa916b694 strnlen vmlinux EXPORT_SYMBOL
 0x1e6d26a8 strstr vmlinux EXPORT_SYMBOL
+0x4531ab62 copy_from_kernel_nofault vmlinux EXPORT_SYMBOL_GPL
+0xfab26d29 copy_from_user_nofault vmlinux EXPORT_SYMBOL_GPL
 SYMEND
 
 awk 'NF>=4{ printf "%s\t%s\t%s\t%s\t\n", $1, $2, $3, $4 }' /tmp/sym.raw > "$GITHUB_WORKSPACE/rt_extra.symvers"

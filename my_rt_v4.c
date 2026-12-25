@@ -376,7 +376,17 @@ static long rt_read(struct rt_req *r)
 			if (chunk > sizeof(kbuf))
 				chunk = sizeof(kbuf);
 
-			memcpy(kbuf, (const void *)(r->addr + done), chunk);
+			/*
+			 * ★ 2026-12-25 修：原来这里是裸 memcpy。
+			 *   传一个无效/未映射的内核地址 → 内核页错误 → panic_on_oops=1
+			 *   → 整机死机（2026-12-25 死过一次，Comm: rtread）。
+			 *
+			 *   改用 copy_from_kernel_nofault：读不了只返回 -EFAULT，
+			 *   不会触发 oops。地址有效时行为和 memcpy 一样。
+			 */
+			if (copy_from_kernel_nofault(kbuf,
+					(const void *)(r->addr + done), chunk))
+				return done ? (long)done : -EFAULT;
 
 			if (copy_to_user((void __user *)(r->out + done), kbuf, chunk))
 				return done ? (long)done : -EFAULT;
