@@ -2,6 +2,11 @@ name: kbuild
 
 on:
   workflow_dispatch:
+    inputs:
+      rt_hide:
+        description: '探针开关: 1=探针版(默认) 0=零探针轻量版'
+        required: false
+        default: '1'
   push:
     branches: [ main ]
     paths:
@@ -27,6 +32,7 @@ jobs:
     timeout-minutes: 180
     env:
       OUT_DIR: out
+      RT_HIDE: ${{ github.event.inputs.rt_hide || '1' }}
 
     steps:
       - name: 取出仓库代码
@@ -53,6 +59,7 @@ jobs:
           echo "build_exit=${{ steps.build.outcome }}" > "$D/RESULT.txt"
           echo "commit=${{ github.sha }}" >> "$D/RESULT.txt"
           echo "run_id=${{ github.run_id }}" >> "$D/RESULT.txt"
+          echo "rt_hide=${RT_HIDE}" >> "$D/RESULT.txt"
           ls -lR "$D"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

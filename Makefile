@@ -4,6 +4,12 @@ obj-m := my_rt_v4.o
 #   注释掉重新编译 = 回到纯只读版
 ccflags-y += -DRT_ENABLE_WRITE
 
+# ★ 2026-12-27 加：探针开关（可覆盖）
+#   RT_HIDE=1（默认）→ 带 9 个 kprobe 的探针版（开发/调试用，能隐藏路径）
+#   RT_HIDE=0         → 编译期裁掉全部探针的**零探针轻量版**（打游戏用，零内核开销）
+RT_HIDE ?= 1
+ccflags-y += -DRT_WITH_HIDE=$(RT_HIDE)
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 
