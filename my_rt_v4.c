@@ -1507,8 +1507,23 @@ static int rt_name_from_filename(unsigned long p, char *out, int cap)
 	if (!fn)
 		return -1;
 
+	/*
+	 * ★ 2026-12-27 修：调用方可能传 ERR_PTR（如 -ENOENT = 0xfffffffffffffffe）。
+	 *   filename_lookup() 自己会用 IS_ERR() 检查，但我们这条 kretprobe
+	 *   在入口就解引用 fn->name，直接触发内核页错误 -> panic_on_oops -> 死机。
+	 *
+	 *   判据：ERR_PTR 是 [0xfffffffffffff001, 0xffffffffffffffff] 这一小段。
+	 *   正常内核指针不会落在这里（内核地址通常 < 0xffffffffffff0000）。
+	 */
+	if ((unsigned long)fn >= (unsigned long)-4095UL)
+		return -1;
+
 	s = fn->name;
 	if (!s)
+		return -1;
+
+	/* 同样的道理：s 也可能是 ERR_PTR */
+	if ((unsigned long)s >= (unsigned long)-4095UL)
 		return -1;
 
 	/* fn->name 可能是内核堆地址（已经在内核里），直接安全拷贝 */
@@ -1553,6 +1568,10 @@ static int rt_name_from_dentry(unsigned long p, char *out, int cap)
 	int n;
 
 	if (!d)
+		return -1;
+
+	/* ★ 2026-12-27 修：dentry 参数也可能是 ERR_PTR，解引用会 panic */
+	if ((unsigned long)d >= (unsigned long)-4095UL)
 		return -1;
 
 	s = d->d_name.name;
