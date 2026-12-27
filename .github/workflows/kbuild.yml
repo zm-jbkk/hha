@@ -6,7 +6,7 @@ on:
       rt_hide:
         description: '探针开关: 1=探针版(默认) 0=零探针轻量版'
         required: false
-        default: '1'
+        default: '0'
   push:
     branches: [ main ]
     paths:
@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 180
     env:
       OUT_DIR: out
-      RT_HIDE: ${{ github.event.inputs.rt_hide || '1' }}
+      RT_HIDE: ${{ github.event.inputs.rt_hide || '0' }}
 
     steps:
       - name: 取出仓库代码
