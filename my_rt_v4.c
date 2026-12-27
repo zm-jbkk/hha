@@ -1646,6 +1646,7 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 	 */
 	u8 *tmp;
 	long off = 0;
+	bool modified = false;
 
 	if (!RT_HIT_GET() || !g_hide_on || !rt_is_target())
 		return;
@@ -1662,6 +1663,11 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 	/* ★ 内层 pt_regs 是 pre 阶段存下来的（post 阶段 regs[0] 已经是返回值了） */
 	inner = this_cpu_read(rt_pcpu_inner);
 	if (!inner) {
+		spin_unlock(&rt_dents_lock);
+		return;
+	}
+	/* ★ 2026-12-27 加：inner 必须是内核指针，防脏值 */
+	if ((unsigned long)inner < 0xffff000000000000UL) {
 		spin_unlock(&rt_dents_lock);
 		return;
 	}
@@ -1688,15 +1694,22 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 
 		if (rt_name_hidden(cur->d_name)) {
 			/*
-			 * 命中：把这一项并进上一项的 d_reclen（用户态遍历时直接跳过）。
-			 * 第一项没有 prev 时，把它改名为 "." 之外的空名，
-			 * 用户态读目录会跳过空名项。
+			 * ★ 2026-12-27 修（两次游戏闪退后加的）：
+			 *   合并时**必须同时把 prev 的 d_off 改成 cur 的 d_off**。
+			 *   原来只改 d_reclen，d_off 还指向被并掉那一项的结尾
+			 *   -> 用户态 telldir/seekdir 会 seek 到记录中间
+			 *   -> 读到垃圾 dirent -> 最终 libc 报
+			 *      "Invalid 0x... passed to free: value not allocated" -> abort。
 			 */
 			if (prev) {
 				prev->d_reclen += reclen;
+				prev->d_off = cur->d_off;
+				modified = true;
 			} else {
-				if (reclen > (u16)offsetof(struct rt_dirent64, d_name))
+				if (reclen > (u16)offsetof(struct rt_dirent64, d_name)) {
 					cur->d_name[0] = 0;
+					modified = true;
+				}
 			}
 		} else {
 			prev = cur;
@@ -1704,6 +1717,16 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 
 		off += reclen;
 		cur = (struct rt_dirent64 *)(tmp + off);
+	}
+
+	/*
+	 * ★ 2026-12-27 修：没改过就**不要回写**。
+	 *   原来每次 getdents64 都 copy_to_user 16KB（哪怕一个名字都没匹配），
+	 *   游戏读目录时被拖得巨卡（探针计数 80 万次）。
+	 */
+	if (!modified) {
+		spin_unlock(&rt_dents_lock);
+		return;
 	}
 
 	/* ★ 2026-12-24 修：copy_to_user 带 warn_unused_result，不判返回值 -Werror 报错 */
