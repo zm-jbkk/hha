@@ -1364,14 +1364,7 @@ static bool g_hide_on = true;
  *   per-CPU 后每个 CPU 一份，pre→post 同 CPU 完成，不会串。
  */
 static DEFINE_PER_CPU(char[256], rt_pcpu_buf);
-static DEFINE_PER_CPU(bool, rt_pcpu_hit);
-
-/*
- * ★ 2026-12-24 加：保存 __arm64_sys_* 的内层 pt_regs 指针。
- *   ARM64 里 x0 既是第一个参数又是返回值寄存器，post 阶段已经被返回值盖掉了，
- *   必须在 pre 阶段先存下来。
- */
-static DEFINE_PER_CPU(struct pt_regs *, rt_pcpu_inner);
+/* ★ 2026-12-27：rt_pcpu_hit / rt_pcpu_inner 已删（getdents 改 kretprobe，用 ri->data 了） */
 
 /*
  * getdents64 过滤用的全局缓冲（16KB）。
@@ -1383,8 +1376,6 @@ static u8 rt_dents_buf[16384];
 static DEFINE_SPINLOCK(rt_dents_lock);
 
 #define RT_BUF()  ((char *)this_cpu_ptr(rt_pcpu_buf))
-#define RT_HIT_SET(v)  do { this_cpu_write(rt_pcpu_hit, (v)); } while (0)
-#define RT_HIT_GET()   this_cpu_read(rt_pcpu_hit)
 
 /*
  * 当前进程是不是要被隐身的那个
@@ -1618,23 +1609,46 @@ struct rt_dirent64 {
  *   原码把外层 regs->regs[1] 当 dirent 缓冲区 → 那是垃圾值，
  *   copy_from_user 全失败，目录过滤从来没生效过。
  */
-static int rt_pre_getdents(struct kprobe *p, struct pt_regs *regs)
+/*
+ * ★★★ 2026-12-27 重构：getdents 从 kprobe 改成 kretprobe ★★★
+ *
+ *   为什么：原来是 kprobe(pre/post) + per-CPU 变量 rt_pcpu_inner 存内层
+ *   pt_regs 指针。**per-CPU 变量在 pre 和 post 之间会串台**：
+ *     - 线程 A 在 CPU0 的 pre 存了 inner_A，之后被迁移到 CPU1 做 post
+ *       -> CPU1 的 flag 是别人的，漏处理
+ *     - 线程 B 在 CPU0 的 pre 把 rt_pcpu_inner 覆盖成 inner_B
+ *       -> 线程 A 的 post 在 CPU0 执行时拿 inner_B 的 ubuf 去 copy_to_user
+ *       -> 把 16KB 写到别人的地址 -> **游戏堆损坏**
+ *       -> libc: "Invalid 0x... passed to free: value not allocated"
+ *
+ *   kretprobe 的 ri->data 是**每次调用独立**的（内核从 per-instance 池里分），
+ *   所以 entry 存进去的东西，return 时读回来一定是同一次调用的。
+ */
+struct rt_dents_data {
+	struct pt_regs *inner;   /* __arm64_sys_getdents64 的内层 pt_regs* */
+	int hit;                 /* 1 = 这次调用是目标进程的，要处理 */
+};
+
+static int rt_ent_getdents(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
+	struct rt_dents_data *d = (struct rt_dents_data *)ri->data;
+
 	__sync_fetch_and_add(&g_pcnt[6], 1);
-	RT_HIT_SET(false);
+	d->hit = 0;
+	d->inner = NULL;
 
 	if (!g_hide_on || !rt_is_target())
 		return 0;
 
-	/* ★ x0 此时还是内层 pt_regs*，先存下来（post 阶段会被返回值盖掉） */
-	this_cpu_write(rt_pcpu_inner, (struct pt_regs *)regs->regs[0]);
-
-	RT_HIT_SET(true);
+	/* x0 = 内层 pt_regs*（syscall wrapper 的约定） */
+	d->inner = (struct pt_regs *)regs->regs[0];
+	d->hit = 1;
 	return 0;
 }
 
-static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+static int rt_ret_getdents(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
+	struct rt_dents_data *d = (struct rt_dents_data *)ri->data;
 	long ret = (long)regs->regs[0];
 	struct pt_regs *inner;
 	struct rt_dirent64 __user *ubuf;
@@ -1648,39 +1662,38 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 	long off = 0;
 	bool modified = false;
 
-	if (!RT_HIT_GET() || !g_hide_on || !rt_is_target())
-		return;
-	RT_HIT_SET(false);
+	if (!d->hit || !g_hide_on || !rt_is_target())
+		return 0;
 
 	spin_lock(&rt_dents_lock);
 	tmp = rt_dents_buf;
 
 	if (ret <= 0 || ret > (long)sizeof(rt_dents_buf)) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
-	/* ★ 内层 pt_regs 是 pre 阶段存下来的（post 阶段 regs[0] 已经是返回值了） */
-	inner = this_cpu_read(rt_pcpu_inner);
+	/* ★ 内层 pt_regs 从 ri->data 拿（每次调用独立，不会串台） */
+	inner = d->inner;
 	if (!inner) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 	/* ★ 2026-12-27 加：inner 必须是内核指针，防脏值 */
 	if ((unsigned long)inner < 0xffff000000000000UL) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
 	ubuf = (struct rt_dirent64 __user *)inner->regs[1];
 	if (!ubuf) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
 	if (copy_from_user(tmp, ubuf, ret)) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
 	cur = (struct rt_dirent64 *)tmp;
@@ -1726,16 +1739,17 @@ static void rt_post_getdents(struct kprobe *p, struct pt_regs *regs, unsigned lo
 	 */
 	if (!modified) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
 	/* ★ 2026-12-24 修：copy_to_user 带 warn_unused_result，不判返回值 -Werror 报错 */
 	if (copy_to_user(ubuf, tmp, ret)) {
 		spin_unlock(&rt_dents_lock);
-		return;
+		return 0;
 	}
 
 	spin_unlock(&rt_dents_lock);
+	return 0;
 }
 
 /* ============================================================================
@@ -2036,17 +2050,18 @@ static struct kretprobe *g_kr_list[] = {
 
 #define RT_KR_NUM  (int)(sizeof(g_kr_list) / sizeof(g_kr_list[0]))
 
-/* getdents 继续用 kprobe（要改的是缓冲区内容，不是返回值） */
-static struct kprobe g_kp_getdents = {
-	.symbol_name = "__arm64_sys_getdents64",
-	.pre_handler = rt_pre_getdents,
-	.post_handler = rt_post_getdents,
+/* getdents 也用 kretprobe（2026-12-27 重构：per-CPU 状态会串台 -> 堆损坏） */
+static struct kretprobe g_kr_getdents = {
+	.kp.symbol_name = "__arm64_sys_getdents64",
+	.entry_handler  = rt_ent_getdents,
+	.handler        = rt_ret_getdents,
+	.data_size      = sizeof(struct rt_dents_data),
+	.maxactive      = 64,
 };
 
 static int g_kr_ok;
-static int g_kr_reg[RT_KR_NUM];
+static int g_kr_reg[RT_KR_NUM + 1];
 static int g_kp_ok;
-static int g_kp_reg;
 
 static int rt_hide_install(void)
 {
@@ -2060,9 +2075,9 @@ static int rt_hide_install(void)
 		}
 	}
 
-	g_kp_reg = 0;
-	if (register_kprobe(&g_kp_getdents) == 0) {
-		g_kp_reg = 1;
+	g_kr_reg[RT_KR_NUM] = 0;
+	if (register_kretprobe(&g_kr_getdents) == 0) {
+		g_kr_reg[RT_KR_NUM] = 1;
 		n++;
 	}
 
@@ -2081,9 +2096,9 @@ static void rt_hide_remove(void)
 			g_kr_reg[i] = 0;
 		}
 	}
-	if (g_kp_reg) {
-		unregister_kprobe(&g_kp_getdents);
-		g_kp_reg = 0;
+	if (g_kr_reg[RT_KR_NUM]) {
+		unregister_kretprobe(&g_kr_getdents);
+		g_kr_reg[RT_KR_NUM] = 0;
 	}
 	g_kr_ok = 0;
 	g_kp_ok = 0;
