@@ -1,0 +1,13 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+/home/runner/work/hha/hha/my_rt_v4.c:2015:25: error: unused variable 'g_kr_faccessat' [-Werror,-Wunused-variable]
+ 2015 | static struct kretprobe g_kr_faccessat = {
+      |                         ^~~~~~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2023:25: error: unused variable 'g_kr_statx' [-Werror,-Wunused-variable]
+ 2023 | static struct kretprobe g_kr_statx = {
+      |                         ^~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2063:25: error: unused variable 'g_kr_upath' [-Werror,-Wunused-variable]
+ 2063 | static struct kretprobe g_kr_upath = {
+      |                         ^~~~~~~~~~
+3 errors generated.
+make[1]: *** [scripts/Makefile.build:250: /home/runner/work/hha/hha/my_rt_v4.o] Error 1
+make: *** [Makefile:2084: /home/runner/work/hha/hha] Error 2
