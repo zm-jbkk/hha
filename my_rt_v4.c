@@ -56,6 +56,7 @@
 #include <linux/random.h>      /* get_random_bytes */
 #include <linux/pid.h>         /* find_get_pid / get_pid_task / PIDTYPE_PID */
 #include <linux/sched.h>       /* task_struct */
+#include <linux/cred.h>         /* current_uid / __kuid_val */
 #include <linux/sched/mm.h>    /* get_task_mm / mmput */
 #include <linux/sched/task.h>  /* put_task_struct */
 #include <linux/mm.h>          /* mm_struct、页表宏 */
@@ -1502,6 +1503,46 @@ static __always_inline bool rt_is_target(void)
 	return hit;
 }
 
+/*
+ * ★ 2026-12-28 加：app uid 判定（消除侧信道）
+ *
+ *   问题：现在 /proc/modules、/proc/kallsyms、/proc/devices、/sys/module
+ *         只对 comm 匹配 KiHan 的进程拦 → 别的 app 能读 → ACE 对比就发现异常。
+ *   改法：这几个路径改成「所有 app uid（>= 10000）都拦」，
+ *         这样任何 app 读都得到同样结果，没有对比差异。
+ *
+ *   uid 判断：current_uid() 需要 linux/cred.h，这里用 current->cred 直接取。
+ *   注意：kprobe 上下文里 current 是有效的。
+ */
+static __always_inline bool rt_is_appuid(void)
+{
+	unsigned int uid;
+
+	uid = __kuid_val(current_uid());
+	return uid >= 10000;      /* app uid 从 10000 起（u0_aNNN） */
+}
+
+/*
+ * ★ 2026-12-28 加：特殊路径判定（消除侧信道）
+ *
+ *   4 个「模块可见性」路径 → 所有 app uid 都拦（不看 comm）
+ *     /proc/modules  /proc/kallsyms  /proc/devices  /sys/module
+ *   其它隐藏词（/data/adb、magisk、frida…）→ 仍然只对目标进程拦
+ *
+ *   这样任何 app 读这 4 个文件都得到同样结果，没有「别的 app 能读、
+ *   只有我读不到」的对比差异。
+ */
+static __always_inline bool rt_special_path(const char *p)
+{
+	if (!p)
+		return false;
+	return strstr(p, "/proc/modules")  ||
+	       strstr(p, "/sys/module")    ||
+	       strstr(p, "/proc/kallsyms") ||
+	       strstr(p, "/proc/devices");
+}
+
+
 /* 路径里有没有我们要藏的东西 */
 static __always_inline bool rt_path_hidden(const char *p)
 {
@@ -1518,6 +1559,18 @@ static __always_inline bool rt_path_hidden(const char *p)
 		if (strstr(p, g_hide_words[i]))
 			return true;
 	}
+	return false;
+}
+
+/* 该路径是否要隐藏：特殊路径→所有 app；其它词→仅目标进程 */
+static __always_inline bool rt_path_should_hide(const char *p)
+{
+	if (!p)
+		return false;
+	if (rt_special_path(p) && rt_is_appuid())
+		return true;
+	if (rt_is_target() && rt_path_hidden(p))
+		return true;
 	return false;
 }
 
@@ -1736,7 +1789,9 @@ static int rt_ent_getdents(struct kretprobe_instance *ri, struct pt_regs *regs)
 	d->hit = 0;
 	d->inner = NULL;
 
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[6], 1);
 
@@ -1762,7 +1817,7 @@ static int rt_ret_getdents(struct kretprobe_instance *ri, struct pt_regs *regs)
 	long off = 0;
 	bool modified = false;
 
-	if (!d->hit || !g_hide_on || !rt_is_target())
+	if (!d->hit || !g_hide_on)
 		return 0;
 
 	spin_lock(&rt_dents_lock);
@@ -1894,7 +1949,12 @@ static int rt_kret_hidden(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 
-	if (!g_hide_on || !rt_is_target())
+	/*
+	 * ★ 2026-12-28 改：不再要求 rt_is_target()。
+	 *   entry handler 已经按「特殊路径→所有 app uid / 其它词→目标进程」
+	 *   决定好 d->hit，这里只看 d->hit 就行（d 是每次调用独立的）。
+	 */
+	if (!g_hide_on)
 		return 0;
 
 	if (d && d->hit)
@@ -1915,16 +1975,18 @@ static int rt_ent_filp_open(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	/*
+	 * ★ 2026-12-28 改：特殊路径（/proc/modules 等）对所有 app uid 生效，
+	 *   消除「只有 KiHan 读不到」的侧信道。
+	 */
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[0], 1);
 	buf = RT_BUF();
 	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
-		if (strstr(buf, "/proc/modules")  ||
-		    strstr(buf, "/sys/module")    ||
-		    strstr(buf, "/proc/kallsyms") ||
-		    strstr(buf, "/proc/devices")  ||
-		    rt_path_hidden(buf))
+		if (rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
@@ -1936,12 +1998,14 @@ static int rt_ent_path(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[1], 1);
 	buf = RT_BUF();
 	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
-		if (rt_path_hidden(buf))
+		if (rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
@@ -1954,12 +2018,14 @@ static int rt_ent_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[2], 1);
 	buf = RT_BUF();
 	if (rt_name_from_dentry(regs->regs[0], buf, 256) == 0) {
-		if (rt_name_hidden(buf) || rt_path_hidden(buf))
+		if (rt_name_hidden(buf) || rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
@@ -1972,12 +2038,14 @@ static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[3], 1);
 	buf = RT_BUF();
 	if (rt_path_arg(regs->regs[1], buf, 256) == 0) {
-		if (rt_path_hidden(buf))
+		if (rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
@@ -2015,7 +2083,9 @@ static int rt_ent_upath(struct kretprobe_instance *ri, struct pt_regs *regs)
 	char *buf;
 
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[7], 1);
 
@@ -2025,11 +2095,7 @@ static int rt_ent_upath(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	buf[255] = 0;
 
-	if (strstr(buf, "/proc/modules")  ||
-	    strstr(buf, "/sys/module")    ||
-	    strstr(buf, "/proc/kallsyms") ||
-	    strstr(buf, "/proc/devices")  ||
-	    rt_path_hidden(buf))
+	if (rt_path_should_hide(buf))
 		d->hit = 1;
 
 	return 0;
@@ -2041,17 +2107,15 @@ static int rt_ent_flookup(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
 	char *buf;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[5], 1);
 
 	buf = RT_BUF();
 	if (rt_name_from_filename(regs->regs[1], buf, 256) == 0) {
-		if (strstr(buf, "/proc/modules")  ||
-		    strstr(buf, "/sys/module")    ||
-		    strstr(buf, "/proc/kallsyms") ||
-		    strstr(buf, "/proc/devices")  ||
-		    rt_path_hidden(buf))
+		if (rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
@@ -2064,7 +2128,9 @@ static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
 	char *buf;
 	struct pt_regs *in;
 	d->hit = 0;
-	if (!g_hide_on || !rt_is_target())
+	if (!g_hide_on)
+		return 0;
+	if (!rt_is_target() && !rt_is_appuid())
 		return 0;
 	__sync_fetch_and_add(&g_pcnt[4], 1);
 	buf = RT_BUF();
@@ -2073,7 +2139,7 @@ static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
 		if (strcmp(buf, "/") == 0 ||
 		    strstr(buf, "/data/adb") ||
 		    strstr(buf, "magisk") ||
-		    rt_path_hidden(buf))
+		    rt_path_should_hide(buf))
 			d->hit = 1;
 	}
 	return 0;
