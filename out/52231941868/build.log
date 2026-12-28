@@ -1,0 +1,17 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+/home/runner/work/hha/hha/my_rt_v4.c:1144:10: error: call to undeclared function 'rt_hide_words'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+ 1144 |                 return rt_hide_words(&r);
+      |                        ^
+/home/runner/work/hha/hha/my_rt_v4.c:1144:10: note: did you mean 'rt_hide_kobj'?
+/home/runner/work/hha/hha/my_rt_v4.c:614:13: note: 'rt_hide_kobj' declared here
+  614 | static long rt_hide_kobj(void)
+      |             ^
+/home/runner/work/hha/hha/my_rt_v4.c:2243:13: error: static declaration of 'rt_hide_words' follows non-static declaration
+ 2243 | static long rt_hide_words(struct rt_req *r)
+      |             ^
+/home/runner/work/hha/hha/my_rt_v4.c:1144:10: note: previous implicit declaration is here
+ 1144 |                 return rt_hide_words(&r);
+      |                        ^
+2 errors generated.
+make[1]: *** [scripts/Makefile.build:250: /home/runner/work/hha/hha/my_rt_v4.o] Error 1
+make: *** [Makefile:2084: /home/runner/work/hha/hha] Error 2
