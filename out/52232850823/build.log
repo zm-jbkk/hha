@@ -1,0 +1,22 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+/home/runner/work/hha/hha/my_rt_v4.c:2080:25: error: unused variable 'g_kr_faccessat' [-Werror,-Wunused-variable]
+ 2080 | static struct kretprobe g_kr_faccessat = {
+      |                         ^~~~~~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2088:25: error: unused variable 'g_kr_statx' [-Werror,-Wunused-variable]
+ 2088 | static struct kretprobe g_kr_statx = {
+      |                         ^~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2096:25: error: unused variable 'g_kr_readlink' [-Werror,-Wunused-variable]
+ 2096 | static struct kretprobe g_kr_readlink = {
+      |                         ^~~~~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2104:25: error: unused variable 'g_kr_execve' [-Werror,-Wunused-variable]
+ 2104 | static struct kretprobe g_kr_execve = {
+      |                         ^~~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2112:25: error: unused variable 'g_kr_statfs' [-Werror,-Wunused-variable]
+ 2112 | static struct kretprobe g_kr_statfs = {
+      |                         ^~~~~~~~~~~
+/home/runner/work/hha/hha/my_rt_v4.c:2128:25: error: unused variable 'g_kr_upath' [-Werror,-Wunused-variable]
+ 2128 | static struct kretprobe g_kr_upath = {
+      |                         ^~~~~~~~~~
+6 errors generated.
+make[1]: *** [scripts/Makefile.build:250: /home/runner/work/hha/hha/my_rt_v4.o] Error 1
+make: *** [Makefile:2084: /home/runner/work/hha/hha] Error 2
