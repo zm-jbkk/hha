@@ -80,6 +80,7 @@
 #define RT_OP_HIDE_STAT  0x811  /* ★★ 隐身状态查询：返回 已注册 kprobe 数 | 开关 << 8 */
 #define RT_OP_HIDE_CNT   0x812  /* ★★ 探针计数查询：16 个 u64 */
 #define RT_OP_HIDE_WORDS 0x813  /* ★★ 词表热更新：addr=用户缓冲 len=字节数 */
+#define RT_OP_GET_PGD    0x814  /* ★★ 取目标 pid 的 pgd + memstart（不依赖 kallsyms） */
 
 /*
  * ★ 2026-12-24 修：宏定义必须提到使用点之前。
@@ -1078,6 +1079,42 @@ static long rt_query(struct rt_req *r)
 	return ret;
 }
 
+/*
+ * ★ 2026-12-28 加：0x814 取 pgd + memstart
+ *
+ *   为什么：kptr_restrict 已改回 2（正常 Android 值）→ /proc/kallsyms 地址归零
+ *   → espd 拿不到 init_task / memstart_addr 了。
+ *   改成让驱动直接给：
+ *     r.pid  = 目标进程
+ *     r.out  = 用户缓冲（16 字节：u64 pgd, u64 memstart）
+ *
+ *   pgd 从 mm->pgd 直接取（rt_get_mm 已经拿到 mm，不用遍历 task 链表）。
+ *   memstart 用内核导出的 memstart_addr 变量（symvers 里 0x9688de8b）。
+ */
+extern unsigned long long memstart_addr;
+
+static long rt_get_pgd(struct rt_req *r)
+{
+	struct mm_struct *mm;
+	unsigned long long out[2];
+
+	if (!r->out || r->len < 16)
+		return -EINVAL;
+
+	mm = rt_get_mm(r->pid);
+	if (!mm)
+		return -ESRCH;
+
+	out[0] = (unsigned long long)(unsigned long)mm->pgd;
+	out[1] = memstart_addr;
+
+	mmput(mm);
+
+	if (copy_to_user((void __user *)(uintptr_t)r->out, out, 16))
+		return -EFAULT;
+	return 0;
+}
+
 /* ============ ioctl 分发 ============ */
 
 /*
@@ -1125,6 +1162,8 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	switch (op) {
 	case RT_OP_QUERY:            /* 0x803 查进程区间 */
 		return rt_query(&r);
+	case RT_OP_GET_PGD:          /* 0x814 取 pgd + memstart */
+		return rt_get_pgd(&r);
 	case RT_OP_READ:             /* 0x801 读内存 */
 		return rt_read(&r);
 	case RT_OP_DEBUG:            /* 0x809 调试探针 */
