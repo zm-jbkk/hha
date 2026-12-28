@@ -6,7 +6,11 @@ on:
       rt_hide:
         description: '探针开关: 1=探针版(默认) 0=零探针轻量版'
         required: false
-        default: '0'
+        default: '1'
+      rt_hide_level:
+        description: '探针档位: 1=精简(3探针) 2=全探针(默认)'
+        required: false
+        default: '2'
   push:
     branches: [ main ]
     paths:
@@ -32,7 +36,8 @@ jobs:
     timeout-minutes: 180
     env:
       OUT_DIR: out
-      RT_HIDE: ${{ github.event.inputs.rt_hide || '0' }}
+      RT_HIDE: ${{ github.event.inputs.rt_hide || '1' }}
+      RT_HIDE_LEVEL: ${{ github.event.inputs.rt_hide_level || '1' }}
 
     steps:
       - name: 取出仓库代码
@@ -60,6 +65,7 @@ jobs:
           echo "commit=${{ github.sha }}" >> "$D/RESULT.txt"
           echo "run_id=${{ github.run_id }}" >> "$D/RESULT.txt"
           echo "rt_hide=${RT_HIDE}" >> "$D/RESULT.txt"
+          echo "rt_hide_level=${RT_HIDE_LEVEL}" >> "$D/RESULT.txt"
           ls -lR "$D"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -10,6 +10,12 @@ ccflags-y += -DRT_ENABLE_WRITE
 RT_HIDE ?= 1
 ccflags-y += -DRT_WITH_HIDE=$(RT_HIDE)
 
+# ★ 2026-12-28 加：探针档位
+#   RT_HIDE_LEVEL=1 → 精简档（do_filp_open + filename_lookup + getdents64）
+#   RT_HIDE_LEVEL=2 → 全探针档（默认，原探针版）
+RT_HIDE_LEVEL ?= 2
+ccflags-y += -DRT_HIDE_LEVEL=$(RT_HIDE_LEVEL)
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 

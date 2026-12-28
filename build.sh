@@ -143,11 +143,13 @@ echo "  [6/7] 编译模块"
 echo "=============================================="
 # ★ 2026-12-27：RT_HIDE 环境变量透传给 make（0=零探针轻量版，1=探针版）
 RT_HIDE_ARG="RT_HIDE=${RT_HIDE:-1}"
+RT_HIDE_LEVEL_ARG="RT_HIDE_LEVEL=${RT_HIDE_LEVEL:-2}"
 echo ">>> 探针开关: $RT_HIDE_ARG  (1=探针版, 0=零探针轻量版)"
 if ! make ARCH=arm64 LLVM=1 \
      M="$GITHUB_WORKSPACE" \
      KBUILD_EXTRA_SYMBOLS="$SYMF" \
      "$RT_HIDE_ARG" \
+     "$RT_HIDE_LEVEL_ARG" \
      modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"; then
   echo ""
   echo "@@@@@@@@@@@@@@ 编译失败诊断 @@@@@@@@@@@@@@"
