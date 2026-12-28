@@ -1,0 +1,10 @@
+  CC [M]  /home/runner/work/hha/hha/my_rt_v4.o
+/home/runner/work/hha/hha/my_rt_v4.c:1094:27: error: redeclaration of 'memstart_addr' with a different type: 'unsigned long long' vs 's64' (aka 'long long')
+ 1094 | extern unsigned long long memstart_addr;
+      |                           ^
+./arch/arm64/include/asm/memory.h:202:14: note: previous declaration is here
+  202 | extern s64                      memstart_addr;
+      |                                 ^
+1 error generated.
+make[1]: *** [scripts/Makefile.build:250: /home/runner/work/hha/hha/my_rt_v4.o] Error 1
+make: *** [Makefile:2084: /home/runner/work/hha/hha] Error 2
