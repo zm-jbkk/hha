@@ -1650,6 +1650,7 @@ static int rt_path_arg(unsigned long arg, char *out, int cap)
 }
 
 /* 从 struct dentry* 里取名字 */
+#if RT_HIDE_LEVEL >= 2
 static int rt_name_from_dentry(unsigned long p, char *out, int cap)
 {
 	struct dentry *d = (struct dentry *)p;
@@ -1674,6 +1675,7 @@ static int rt_name_from_dentry(unsigned long p, char *out, int cap)
 	out[n] = 0;
 	return 0;
 }
+#endif
 
 /* ============================================================================
  *  getdents64 目录过滤
@@ -1928,6 +1930,7 @@ static int rt_ent_filp_open(struct kretprobe_instance *ri, struct pt_regs *regs)
 	return 0;
 }
 
+#if RT_HIDE_LEVEL >= 2
 static int rt_ent_path(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
@@ -1943,7 +1946,9 @@ static int rt_ent_path(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	return 0;
 }
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static int rt_ent_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
@@ -1959,7 +1964,9 @@ static int rt_ent_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	return 0;
 }
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
@@ -1975,6 +1982,7 @@ static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	return 0;
 }
+#endif
 
 /*
  * ★ 2026-12-25 加：filename_lookup 是 stat / access / open / readlink / execve
@@ -2000,6 +2008,7 @@ static int rt_ent_execve(struct kretprobe_instance *ri, struct pt_regs *regs)
  *   所以用 copy_from_user_nofault（已导出，kprobe-safe）来读。
  *   x1 读不到就跳过（不影响正常流程）。
  */
+#if RT_HIDE_LEVEL >= 2
 static int rt_ent_upath(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
@@ -2025,6 +2034,7 @@ static int rt_ent_upath(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	return 0;
 }
+#endif
 
 static int rt_ent_flookup(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -2047,6 +2057,7 @@ static int rt_ent_flookup(struct kretprobe_instance *ri, struct pt_regs *regs)
 	return 0;
 }
 
+#if RT_HIDE_LEVEL >= 2
 static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rt_kret_data *d = (struct rt_kret_data *)ri->data;
@@ -2067,6 +2078,7 @@ static int rt_ent_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	return 0;
 }
+#endif
 
 /* kretprobe 实例 */
 static struct kretprobe g_kr_filp_open = {
@@ -2077,6 +2089,7 @@ static struct kretprobe g_kr_filp_open = {
 	.maxactive      = 64,
 };
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_faccessat = {
 	.kp.symbol_name = "do_faccessat",
 	.entry_handler  = rt_ent_path,
@@ -2084,7 +2097,9 @@ static struct kretprobe g_kr_faccessat = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_statx = {
 	.kp.symbol_name = "vfs_statx",
 	.entry_handler  = rt_ent_path,
@@ -2092,7 +2107,9 @@ static struct kretprobe g_kr_statx = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_readlink = {
 	.kp.symbol_name = "vfs_readlink",
 	.entry_handler  = rt_ent_readlink,
@@ -2100,7 +2117,9 @@ static struct kretprobe g_kr_readlink = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_execve = {
 	.kp.symbol_name = "do_execveat_common",
 	.entry_handler  = rt_ent_execve,
@@ -2108,7 +2127,9 @@ static struct kretprobe g_kr_execve = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_statfs = {
 	.kp.symbol_name = "__arm64_sys_statfs",
 	.entry_handler  = rt_ent_statfs,
@@ -2116,6 +2137,7 @@ static struct kretprobe g_kr_statfs = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
 static struct kretprobe g_kr_flookup = {
 	.kp.symbol_name = "filename_lookup",
@@ -2125,6 +2147,7 @@ static struct kretprobe g_kr_flookup = {
 	.maxactive      = 64,
 };
 
+#if RT_HIDE_LEVEL >= 2
 static struct kretprobe g_kr_upath = {
 	.kp.symbol_name = "user_path_at_empty",
 	.entry_handler  = rt_ent_upath,
@@ -2132,6 +2155,7 @@ static struct kretprobe g_kr_upath = {
 	.data_size      = sizeof(struct rt_kret_data),
 	.maxactive      = 64,
 };
+#endif
 
 /*
  * ★ 2026-12-27 裁探针：9 → 6
