@@ -1091,7 +1091,8 @@ static long rt_query(struct rt_req *r)
  *   pgd 从 mm->pgd 直接取（rt_get_mm 已经拿到 mm，不用遍历 task 链表）。
  *   memstart 用内核导出的 memstart_addr 变量（symvers 里 0x9688de8b）。
  */
-extern unsigned long long memstart_addr;
+/* memstart_addr 内核里声明是 s64（asm/memory.h:202），别写成 unsigned long long */
+extern s64 memstart_addr;
 
 static long rt_get_pgd(struct rt_req *r)
 {
@@ -1106,7 +1107,7 @@ static long rt_get_pgd(struct rt_req *r)
 		return -ESRCH;
 
 	out[0] = (unsigned long long)(unsigned long)mm->pgd;
-	out[1] = memstart_addr;
+	out[1] = (unsigned long long)memstart_addr;
 
 	mmput(mm);
 
