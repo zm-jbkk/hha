@@ -149,6 +149,7 @@ struct rt_req {
 
 #if RT_WITH_HIDE
 static long rt_hide_cnt(struct rt_req *r);
+static long rt_hide_words(struct rt_req *r);   /* ★ 0x813 词表热更新 */
 #endif
 
 /* 0x803 查询返回的结构 */
