@@ -78,6 +78,7 @@
 #define RT_OP_HIDE_PROC  0x810  /* ★★ 按进程隐身：kprobe 四路拦截（addr=1 开 / 0 关） */
 #define RT_OP_HIDE_STAT  0x811  /* ★★ 隐身状态查询：返回 已注册 kprobe 数 | 开关 << 8 */
 #define RT_OP_HIDE_CNT   0x812  /* ★★ 探针计数查询：16 个 u64 */
+#define RT_OP_HIDE_WORDS 0x813  /* ★★ 词表热更新：addr=用户缓冲 len=字节数 */
 
 /*
  * ★ 2026-12-24 修：宏定义必须提到使用点之前。
@@ -91,6 +92,21 @@
  */
 #ifndef RT_WITH_HIDE
 #define RT_WITH_HIDE 1
+#endif
+
+/*
+ * ★ 2026-12-28 加：探针档位（RT_HIDE_LEVEL）
+ *
+ *   0 = 零探针（等同 RT_WITH_HIDE=0）
+ *   1 = 精简档：只挂 do_filp_open + filename_lookup + getdents64
+ *       —— 覆盖 open / stat / access / 目录列举，CPU 代价最低
+ *   2 = 全探针：再加 readlink / execve / statfs（原探针版）
+ *
+ *   为什么要档位：全探针一局 287 万次 → 67% CPU → ANR。
+ *   精简档只留「反作弊最常用的三条路」，够用且几乎不耗 CPU。
+ */
+#ifndef RT_HIDE_LEVEL
+#define RT_HIDE_LEVEL 2
 #endif
 
 /*
@@ -1124,6 +1140,8 @@ static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return rt_hide_stat();
 	case RT_OP_HIDE_CNT:         /* 0x812 探针计数查询 */
 		return rt_hide_cnt(&r);
+	case RT_OP_HIDE_WORDS:       /* 0x813 词表热更新 */
+		return rt_hide_words(&r);
 #endif
 #if RT_WITH_HWBP
 	case RT_OP_BP_SET:           /* 0x80D 设硬件断点 */
@@ -1353,6 +1371,40 @@ static const char *g_hide_names[] = {
 	NULL
 };
 
+/* ============================================================================
+ * ★ 2026-12-28 加：词表热更新（ioctl 0x813）
+ * ============================================================================
+ *  为什么：隐藏词表原来编译期写死在 ko 里，改一条词就要重编 ko + 重新分发。
+ *          现在做成可热更新的静态表，用户态写文本文件 → ioctl 灌进来。
+ *
+ *  格式（一行一条，'#' 开头是注释）：
+ *      comm:KiHan         目标进程 comm 片段
+ *      word:/data/adb     路径片段
+ *      name:rthide        目录项基名片段
+ *
+ *  限制：每类最多 24 条、每条最长 63 字节（静态数组，不用 kmalloc）。
+ *        热表为空时自动回退到编译期的静态表。
+ * ============================================================================ */
+#define RT_WL_MAX   24
+#define RT_WL_LEN   64
+
+static char g_comm_hot[RT_WL_MAX][RT_WL_LEN];
+static char g_word_hot[RT_WL_MAX][RT_WL_LEN];
+static char g_name_hot[RT_WL_MAX][RT_WL_LEN];
+static int  g_comm_n, g_word_n, g_name_n;
+
+/* 热表里有没有匹配（strstr） */
+static __always_inline bool rt_hot_match(char (*tab)[RT_WL_LEN], int n, const char *s)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		if (tab[i][0] && strstr(s, tab[i]))
+			return true;
+	}
+	return false;
+}
+
+
 /*
  * ★ 2026-12-24 改：默认就开。
  *   原来 g_hide_on 初始 false，insmod 后什么都不藏，必须再发 0x810 才生效；
@@ -1397,6 +1449,10 @@ static __always_inline bool rt_comm_match(const char *c)
 
 	if (!c || !c[0])
 		return false;
+
+	/* 先查热表（0x813 灌进来的） */
+	if (g_comm_n > 0 && rt_hot_match(g_comm_hot, g_comm_n, c))
+		return true;
 
 	for (i = 0; g_hide_comm[i]; i++) {
 		if (strstr(c, g_hide_comm[i]))
@@ -1453,6 +1509,10 @@ static __always_inline bool rt_path_hidden(const char *p)
 	if (!p)
 		return false;
 
+	/* 先查热表 */
+	if (g_word_n > 0 && rt_hot_match(g_word_hot, g_word_n, p))
+		return true;
+
 	for (i = 0; g_hide_words[i]; i++) {
 		if (strstr(p, g_hide_words[i]))
 			return true;
@@ -1475,6 +1535,10 @@ static __always_inline bool rt_name_hidden(const char *n)
 
 	if (strcmp(n, "su") == 0 || strcmp(n, "ksud") == 0 ||
 	    strcmp(n, "busybox") == 0)
+		return true;
+
+	/* 先查热表 */
+	if (g_name_n > 0 && rt_hot_match(g_name_hot, g_name_n, n))
 		return true;
 
 	for (i = 0; g_hide_names[i]; i++) {
@@ -2086,10 +2150,12 @@ static struct kretprobe g_kr_upath = {
  */
 static struct kretprobe *g_kr_list[] = {
 	&g_kr_filp_open,
+	&g_kr_flookup,          /* filename_lookup：stat/access 公共层，精简档必留 */
+#if RT_HIDE_LEVEL >= 2
 	&g_kr_readlink,
 	&g_kr_execve,
 	&g_kr_statfs,
-	&g_kr_flookup,
+#endif
 };
 
 #define RT_KR_NUM  (int)(sizeof(g_kr_list) / sizeof(g_kr_list[0]))
@@ -2159,6 +2225,106 @@ static long rt_hide_proc_toggle(unsigned long on)
  * 0x811 隐身状态查询
  *   返回值 = (g_kp_ok & 0xff) | (g_hide_on ? 0x100 : 0)
  */
+/* ============================================================================
+ * 0x813 词表热更新
+ *   r.addr = 用户态缓冲区指针（文本）
+ *   r.len  = 字节数（最多 4096）
+ *
+ * 格式（一行一条，'#' 开头注释）：
+ *     comm:KiHan
+ *     word:/data/adb
+ *     name:rthide
+ *
+ * 灌入前先清空热表；解析失败的行走静态表兜底。
+ * ============================================================================ */
+/* 词表解析用的静态缓冲（BSS，不用 kmalloc；只用一次，ioctl 上下文串行） */
+static char rt_wl_buf[4096];
+
+static long rt_hide_words(struct rt_req *r)
+{
+	char *buf = rt_wl_buf;
+	int n, i, pos, len;
+	int cn = 0, wn = 0, nn = 0;
+
+	if (!r->addr || r->len == 0 || r->len > sizeof(rt_wl_buf) - 1)
+		return -EINVAL;
+
+	n = (int)r->len;
+	if (copy_from_user(buf, (void __user *)r->addr, n))
+		return -EFAULT;
+	buf[n] = 0;
+
+	/* 先清空热表 */
+	for (i = 0; i < RT_WL_MAX; i++) {
+		g_comm_hot[i][0] = 0;
+		g_word_hot[i][0] = 0;
+		g_name_hot[i][0] = 0;
+	}
+	g_comm_n = g_word_n = g_name_n = 0;
+
+	/* 按行解析 */
+	pos = 0;
+	while (pos < n) {
+		int start = pos;
+		int eol;
+		char *line;
+
+		while (pos < n && buf[pos] != '\n')
+			pos++;
+		eol = pos;
+		if (pos < n) pos++;
+
+		line = buf + start;
+		buf[eol] = 0;
+
+		/* 去前导空格 */
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (*line == 0 || *line == '#')
+			continue;
+
+		len = (int)strnlen(line, RT_WL_LEN - 1);
+		if (len <= 0)
+			continue;
+
+		/*
+		 * 注意：内核符号白名单里没有 strncmp / memcmp，
+		 * 这里用「memcpy 5 字节 + strcmp」代替（memcpy 和 strcmp 都在白名单里）。
+		 */
+		{
+			char tag[8];
+			memcpy(tag, line, 5);
+			tag[5] = 0;
+
+			if (strcmp(tag, "comm:") == 0) {
+				if (cn < RT_WL_MAX) {
+					memcpy(g_comm_hot[cn], line + 5, RT_WL_LEN - 1);
+					g_comm_hot[cn][RT_WL_LEN - 1] = 0;
+					cn++;
+				}
+			} else if (strcmp(tag, "word:") == 0) {
+				if (wn < RT_WL_MAX) {
+					memcpy(g_word_hot[wn], line + 5, RT_WL_LEN - 1);
+					g_word_hot[wn][RT_WL_LEN - 1] = 0;
+					wn++;
+				}
+			} else if (strcmp(tag, "name:") == 0) {
+				if (nn < RT_WL_MAX) {
+					memcpy(g_name_hot[nn], line + 5, RT_WL_LEN - 1);
+					g_name_hot[nn][RT_WL_LEN - 1] = 0;
+					nn++;
+				}
+			}
+		}
+	}
+
+	g_comm_n = cn;
+	g_word_n = wn;
+	g_name_n = nn;
+
+	return (long)((cn << 16) | (wn << 8) | nn);
+}
+
 /*
  * 0x812 探针计数查询：把 g_pcnt[16] 拷到用户缓冲区
  *   r.out = 用户缓冲区（128 字节）
